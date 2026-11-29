@@ -93,6 +93,17 @@ impl Drop for Cable {
     }
 }
 
+/// Write `n` scripted frames into PTY B, ~10 ms apart.
+fn stream_n(port: &mut std::fs::File, n: u32, mut lines: impl FnMut(u32) -> Vec<u8>) {
+    for i in 0..n {
+        port.write_all(&lines(i)).expect("write PTY B");
+        port.flush().unwrap();
+        std::thread::sleep(ms(10));
+    }
+}
+
+const FRAMES: u32 = 60;
+
 /// Stream lines into PTY B for `dur`, ignoring write errors (cable may be gone).
 fn stream(port: &mut std::fs::File, dur: Duration, mut lines: impl FnMut(u32) -> Vec<u8>) {
     let end = Instant::now() + dur;
@@ -190,7 +201,9 @@ fn serial_frames_drive_dmx_and_stopping_triggers_failover() {
         b":1\n",
     ];
     let long = [b'x'; 300];
-    stream(&mut port, ms(1000), |i| {
+    // A fixed script (not a fixed duration): host sleep precision varies
+    // (macOS CI oversleeps), and exact counts make the assertions sharper.
+    stream_n(&mut port, FRAMES, |i| {
         let mut l = b"sonar:0.75\r\n".to_vec();
         if i % 5 == 0 {
             l.extend_from_slice(junk[(i as usize / 5) % junk.len()]);
@@ -238,9 +251,12 @@ fn serial_frames_drive_dmx_and_stopping_triggers_failover() {
     );
 
     // Malformed lines were counted and skipped without disturbing the stream.
-    assert!(stats.serial_malformed >= 10, "{stats:?}");
-    assert!(stats.serial_unmapped >= 3, "{stats:?}");
-    assert!(stats.events_sent >= 50, "{stats:?}");
+    // 60 valid + 12 junk + 1 over-long line. Junk cycles garbage, `sonar:abc`,
+    // `ghost:0.5` (unknown id), `\r` and `:1`, which is 3,3,2,2,2 of each.
+    assert_eq!(stats.serial_lines, FRAMES as u64 + 12 + 1, "{stats:?}");
+    assert_eq!(stats.serial_malformed, 3 + 3 + 2 + 2 + 1, "{stats:?}");
+    assert_eq!(stats.serial_unmapped, 2, "{stats:?}");
+    assert_eq!(stats.events_sent, FRAMES as u64, "{stats:?}");
     assert_eq!(stats.serial_disconnects, 0, "{stats:?}");
 
     // 2. Stopping the stream triggers the watchdog crossfade to the fallback.
