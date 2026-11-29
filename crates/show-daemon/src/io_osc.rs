@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crossbeam_channel::{Sender, TrySendError};
+use crossbeam_channel::Sender;
 use rosc::{OscPacket, OscType};
 use show_core::ControlEvent;
 use tokio::net::UdpSocket;
@@ -71,11 +71,7 @@ fn dispatch(
                 value,
                 at,
             };
-            match events.try_send(ev) {
-                Ok(()) => stats::add(&stats.events_sent, 1),
-                Err(TrySendError::Full(_)) => stats::add(&stats.events_dropped, 1),
-                Err(TrySendError::Disconnected(_)) => {}
-            }
+            crate::emit(events, stats, ev);
         }
     }
 }

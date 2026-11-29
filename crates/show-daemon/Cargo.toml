@@ -20,6 +20,7 @@ rosc.workspace = true
 rtrb.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-serial.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 triple_buffer.workspace = true

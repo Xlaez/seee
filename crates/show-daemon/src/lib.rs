@@ -11,6 +11,7 @@
 pub mod audio;
 mod core_thread;
 mod io_osc;
+mod io_serial;
 mod lighting;
 mod rt_priority;
 pub mod stats;
@@ -23,8 +24,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use crossbeam_channel::Sender;
-use show_core::{DmxFrame, Engine, ShowSnapshot};
+use crossbeam_channel::{Sender, TrySendError};
+use show_core::{ControlEvent, DmxFrame, Engine, ShowSnapshot};
 use tokio::sync::watch;
 
 use crate::audio::{AudioBackend, NullAudio};
@@ -63,6 +64,16 @@ pub enum InstallError {
     RequiresRestart,
     #[error("the core thread has stopped")]
     CoreStopped,
+}
+
+/// Hand an event to the core without ever blocking: on a full channel the
+/// event is dropped and counted (invariant #1).
+pub(crate) fn emit(events: &Sender<ControlEvent>, stats: &Stats, ev: ControlEvent) {
+    match events.try_send(ev) {
+        Ok(()) => stats::add(&stats.events_sent, 1),
+        Err(TrySendError::Full(_)) => stats::add(&stats.events_dropped, 1),
+        Err(TrySendError::Disconnected(_)) => {}
+    }
 }
 
 pub struct Daemon;
@@ -118,16 +129,27 @@ impl Daemon {
                 };
                 runtime.spawn(io_osc::run(
                     sock,
-                    view_rx,
-                    event_tx,
+                    view_rx.clone(),
+                    event_tx.clone(),
                     stats.clone(),
-                    shutdown_rx,
+                    shutdown_rx.clone(),
                 ));
                 tracing::info!("OSC input listening on {local}");
                 Some(local)
             }
             None => None,
         };
+
+        for cfg in &snapshot.serial {
+            runtime.spawn(io_serial::run(
+                cfg.clone(),
+                view_rx.clone(),
+                event_tx.clone(),
+                stats.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+        drop((view_rx, event_tx, shutdown_rx));
 
         // ---- outputs + core
         let lighting =

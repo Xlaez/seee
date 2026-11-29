@@ -29,7 +29,8 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
    ▼
  I/O plane (tokio)            Deterministic core (dedicated OS thread)
    OSC (rosc) ──────────────▶   fixed timestep (tick_hz, default 60 Hz)
-   serial/MIDI/MQTT [next]      EMA smoothing, heartbeat watchdog,
+   serial (tokio-serial)        EMA smoothing, heartbeat watchdog,
+   MIDI/MQTT [next]
    bounded crossbeam,           failover crossfade, route → DmxFrame
    try_send (drop + count)            │ triple buffer (lock-free, latest-wins)
                                       ▼
@@ -109,6 +110,16 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 - **Inputs:** OSC messages and bundles. The first argument may be a
   float/double/int/bool. Values are clamped to `0..=1`; non-finite values are
   dropped.
+- **Serial:** each `[[input.serial]]` port reads newline-delimited
+  `<sensor_id>:<value>` frames (`\r\n` is fine). A node with
+  `protocol = "serial"` matches on `address`, which defaults to its `id`.
+  Malformed or over-long lines (more than 128 bytes) are counted
+  (`serial_malformed`) and skipped. Lines with an unknown id are counted as
+  `serial_unmapped`. A lost port (EOF or I/O error, e.g. a yanked USB cable)
+  is reopened with 200 ms → 2 s exponential backoff. While the port is down
+  no events flow, so the ordinary watchdog fails the affected nodes over;
+  there is no special-case path. Line framing (`show_core::protocol::serial`)
+  uses a fixed buffer.
 - **Outputs:** every Art-Net/sACN output sends every universe that a route
   references, continuously at `lighting_hz`, with full 512-slot packets.
   sACN with no `target` sends multicast to `239.255.hi.lo:5568`.
@@ -122,6 +133,7 @@ cargo build --workspace
 cargo test --workspace                     # all unit + loopback integration tests
 cargo test -p show-core                    # pure logic only (fast)
 cargo test -p show-daemon --test loopback  # UDP loopback harness
+cargo test -p show-daemon --test serial_socat  # virtual serial (needs `socat`; skips otherwise)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -133,6 +145,10 @@ RUST_LOG=debug cargo run -p show-daemon -- run show.toml
 Manual poking without hardware:
 
 ```bash
+# Virtual ESP32: link two PTYs, point [[input.serial]] path at /tmp/esp32, then type frames
+socat -d -d pty,raw,echo=0,link=/tmp/esp32 pty,raw,echo=0,link=/tmp/sensor &
+echo "sonar:0.6" > /tmp/sensor
+
 # Send a sensor value (needs python-osc), then watch with sACNView / ArtNetView
 python3 -c "from pythonosc.udp_client import SimpleUDPClient as C; C('127.0.0.1', 9000).send_message('/sensor/ultrasonic_1', 0.8)"
 ```
@@ -155,7 +171,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 
 ## Roadmap pointers (not in Milestone 0)
 
-Serial (`tokio-serial`), MIDI (`midir`) and MQTT (`rumqttc`) ingestion;
+MIDI (`midir`) and MQTT (`rumqttc`) ingestion;
 ArtPoll discovery; sACN sync, change-detection and keep-alive modes; noise
 (out-of-bounds) failover; the kira audio backend; the axum + rust-embed web
 UI with WebSocket telemetry; OS real-time thread priority; Phase 2 wgpu
