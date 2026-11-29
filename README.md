@@ -1,0 +1,46 @@
+# showrunner
+
+A local-first, headless live show controller written in Rust. One binary
+takes sensor input (OSC today; serial, MIDI and MQTT next) and drives
+lighting (Art-Net 4 and sACN/E1.31) and audio. It runs on a Raspberry Pi, an
+N100 mini-PC, macOS or Windows. It has no license dongles, no output caps and
+no universe limits.
+
+> **Status: Milestone 0.** The OSC → smoothing/watchdog → 44 Hz Art-Net and
+> sACN path works end to end and is verified by loopback tests. The web UI,
+> audio playback and the other inputs are not built yet.
+
+## Quickstart (no hardware needed)
+
+```bash
+cargo run -p show-daemon -- check show.toml
+```
+
+```bash
+cargo run -p show-daemon -- run show.toml --dry-run
+```
+
+Then send a sensor value and watch the output in
+[sACNView](https://sacnview.org) or ArtNetView on `127.0.0.1`:
+
+```bash
+python3 -c "from pythonosc.udp_client import SimpleUDPClient as C; C('127.0.0.1', 9000).send_message('/sensor/ultrasonic_1', 0.8)"
+```
+
+Stop sending, and after `ttl_ms` the light crossfades to the node's
+`fallback` value.
+
+## Show files
+
+See [`show.toml`](show.toml) for an annotated example. A show declares
+sensor **nodes** (protocol, address, heartbeat TTL, EMA smoothing,
+fallback value, fade time) and **routes** that map each node's normalized
+`0.0..=1.0` value onto 1-indexed DMX universe/channel ranges.
+
+## Development
+
+```bash
+cargo test --workspace
+```
+
+Architecture, invariants and contribution rules are in [AGENTS.md](AGENTS.md).

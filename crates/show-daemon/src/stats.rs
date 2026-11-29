@@ -1,0 +1,60 @@
+//! Lock-free telemetry counters shared by all planes. Real-time threads only
+//! ever do `fetch_add`/`store` with `Relaxed` ordering here; never log.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+macro_rules! stats {
+    ($($(#[$m:meta])* $name:ident),* $(,)?) => {
+        #[derive(Debug, Default)]
+        pub struct Stats { $($(#[$m])* pub $name: AtomicU64,)* }
+
+        /// Plain copy of [`Stats`] at one instant.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct StatsSnapshot { $($(#[$m])* pub $name: u64,)* }
+
+        impl Stats {
+            pub fn snapshot(&self) -> StatsSnapshot {
+                StatsSnapshot { $($name: self.$name.load(Relaxed),)* }
+            }
+        }
+    };
+}
+
+stats! {
+    /// UDP datagrams received on the OSC socket.
+    osc_packets,
+    /// OSC datagrams that failed to decode.
+    osc_decode_errors,
+    /// OSC messages whose address matched no node (or had no usable argument).
+    osc_unmapped,
+    /// Events handed to the core.
+    events_sent,
+    /// Events dropped because the core's bounded channel was full.
+    events_dropped,
+    /// Core ticks executed.
+    core_ticks,
+    /// Core ticks that finished after their deadline.
+    core_overruns,
+    /// Events the core rejected for referencing another snapshot generation.
+    events_stale_generation,
+    /// Watchdog failovers triggered.
+    failovers,
+    /// Snapshots installed after boot.
+    snapshots_installed,
+    /// Lighting frames emitted by the pacer (one per paced tick).
+    lighting_frames,
+    /// UDP packets successfully sent (all protocols/universes/targets).
+    packets_sent,
+    /// UDP send failures.
+    send_errors,
+    /// Audio commands consumed by the audio backend.
+    audio_commands,
+}
+
+pub(crate) fn add(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Relaxed);
+}
+
+pub(crate) fn set(c: &AtomicU64, n: u64) {
+    c.store(n, Relaxed);
+}

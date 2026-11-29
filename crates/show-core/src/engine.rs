@@ -1,0 +1,413 @@
+//! The deterministic show engine: EMA smoothing, per-node heartbeat watchdog,
+//! failover crossfade, and route → DMX rendering.
+//!
+//! The engine is pure: time is injected as a [`Duration`] since an arbitrary
+//! monotonic epoch, so unit tests are exact and reproducible. It is driven by
+//! the core thread at a fixed timestep; [`Engine::tick`] and
+//! [`Engine::ingest_sensor`] never allocate.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::config::ShowSnapshot;
+use crate::dmx::DmxFrame;
+use crate::event::{ControlEvent, NodeIdx};
+
+/// Health of a sensor node as seen by the watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeHealth {
+    /// No packet received yet; output holds the fallback value.
+    Waiting,
+    /// Packets arriving within TTL; output follows the smoothed input.
+    Live,
+    /// TTL expired; output is crossfading to the fallback value.
+    FailingOver,
+    /// TTL expired and the crossfade has completed.
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Live,
+    Fading { from: f32, start: Duration },
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NodeState {
+    raw: f32,
+    smoothed: f32,
+    output: f32,
+    last_seen: Option<Duration>,
+    mode: Mode,
+}
+
+impl NodeState {
+    fn boot(fallback: f32) -> Self {
+        Self {
+            raw: fallback,
+            smoothed: fallback,
+            output: fallback,
+            last_seen: None,
+            mode: Mode::Fallback,
+        }
+    }
+}
+
+/// Monotonic counters, readable by telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineCounters {
+    pub ticks: u64,
+    pub events_applied: u64,
+    /// Events dropped because they referenced an older/newer snapshot.
+    pub events_stale_generation: u64,
+    /// Events whose value was outside `0.0..=1.0` and got clamped.
+    pub values_clamped: u64,
+    pub failovers: u64,
+}
+
+pub struct Engine {
+    snapshot: Arc<ShowSnapshot>,
+    generation: u64,
+    nodes: Vec<NodeState>,
+    counters: EngineCounters,
+}
+
+impl Engine {
+    pub fn new(snapshot: Arc<ShowSnapshot>, generation: u64) -> Self {
+        let nodes = snapshot
+            .nodes
+            .iter()
+            .map(|n| NodeState::boot(n.fallback))
+            .collect();
+        Self {
+            snapshot,
+            generation,
+            nodes,
+            counters: EngineCounters::default(),
+        }
+    }
+
+    pub fn snapshot(&self) -> &Arc<ShowSnapshot> {
+        &self.snapshot
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn counters(&self) -> EngineCounters {
+        self.counters
+    }
+
+    /// Atomically replace the show. Must be called *between* ticks (the core
+    /// thread does this at a frame boundary). Nodes whose `id` survives keep
+    /// their smoothing/watchdog state so edits don't cause visible jumps.
+    /// Allocates; this is a snapshot boundary, not a real-time tick.
+    pub fn install(&mut self, snapshot: Arc<ShowSnapshot>, generation: u64) {
+        let nodes = snapshot
+            .nodes
+            .iter()
+            .map(|spec| {
+                self.snapshot
+                    .node_index(&spec.id)
+                    .map(|old| self.nodes[usize::from(old.0)])
+                    .unwrap_or_else(|| NodeState::boot(spec.fallback))
+            })
+            .collect();
+        self.nodes = nodes;
+        self.snapshot = snapshot;
+        self.generation = generation;
+    }
+
+    /// Apply a [`ControlEvent`], converting its `Instant` against `epoch`.
+    pub fn ingest(&mut self, event: ControlEvent, epoch: Instant) {
+        match event {
+            ControlEvent::Sensor {
+                generation,
+                node,
+                value,
+                at,
+            } => {
+                self.ingest_sensor(generation, node, value, at.saturating_duration_since(epoch));
+            }
+        }
+    }
+
+    /// Record a sensor reading taken at `at` (time since epoch).
+    pub fn ingest_sensor(&mut self, generation: u64, node: NodeIdx, value: f32, at: Duration) {
+        if generation != self.generation {
+            self.counters.events_stale_generation += 1;
+            return;
+        }
+        let Some(st) = self.nodes.get_mut(usize::from(node.0)) else {
+            self.counters.events_stale_generation += 1;
+            return;
+        };
+        if !value.is_finite() {
+            return;
+        }
+        let clamped = value.clamp(0.0, 1.0);
+        if clamped != value {
+            self.counters.values_clamped += 1;
+        }
+        st.raw = clamped;
+        st.last_seen = Some(st.last_seen.map_or(at, |t| t.max(at)));
+        self.counters.events_applied += 1;
+    }
+
+    /// Advance one fixed timestep at time `now` and render into `frame`.
+    pub fn tick(&mut self, now: Duration, frame: &mut DmxFrame) {
+        self.counters.ticks += 1;
+        let snap = &*self.snapshot;
+
+        for (st, spec) in self.nodes.iter_mut().zip(&snap.nodes) {
+            let live = st
+                .last_seen
+                .is_some_and(|t| now.saturating_sub(t) <= spec.ttl);
+            if live {
+                if st.mode != Mode::Live {
+                    // Recovering (or first packet): glide from wherever we are.
+                    st.mode = Mode::Live;
+                    st.smoothed = st.output;
+                }
+                st.smoothed += spec.alpha * (st.raw - st.smoothed);
+                st.output = st.smoothed;
+                continue;
+            }
+            if st.mode == Mode::Live {
+                // Fade starts at the instant the TTL actually expired, not at
+                // the tick that noticed it, so timing is tick-rate independent.
+                let start = st.last_seen.map_or(now, |t| t + spec.ttl);
+                st.mode = Mode::Fading {
+                    from: st.output,
+                    start,
+                };
+                self.counters.failovers += 1;
+            }
+            if let Mode::Fading { from, start } = st.mode {
+                let elapsed = now.saturating_sub(start);
+                if spec.fade.is_zero() || elapsed >= spec.fade {
+                    st.mode = Mode::Fallback;
+                } else {
+                    let p = elapsed.as_secs_f32() / spec.fade.as_secs_f32();
+                    st.output = from + (spec.fallback - from) * p;
+                }
+            }
+            if st.mode == Mode::Fallback {
+                st.output = spec.fallback;
+            }
+        }
+
+        // Render. Layout changes only after a snapshot install.
+        if frame.layout_generation != self.generation
+            || frame.universes.len() != snap.universes.len()
+        {
+            frame.set_layout(self.generation, &snap.universes);
+        }
+        for u in &mut frame.universes {
+            u.data.fill(0);
+        }
+        for r in &snap.routes {
+            let v = self.nodes[usize::from(r.node.0)].output;
+            let lo = f32::from(r.lo);
+            let dmx = (lo + (f32::from(r.hi) - lo) * v).round().clamp(0.0, 255.0) as u8;
+            for slot in &mut frame.universes[r.universe_slot].data[r.start..r.end] {
+                *slot = (*slot).max(dmx); // HTP merge for overlapping routes
+            }
+        }
+    }
+
+    pub fn node_output(&self, node: NodeIdx) -> Option<f32> {
+        self.nodes.get(usize::from(node.0)).map(|s| s.output)
+    }
+
+    pub fn node_health(&self, node: NodeIdx) -> Option<NodeHealth> {
+        self.nodes.get(usize::from(node.0)).map(|s| match s.mode {
+            Mode::Live => NodeHealth::Live,
+            Mode::Fading { .. } => NodeHealth::FailingOver,
+            Mode::Fallback if s.last_seen.is_none() => NodeHealth::Waiting,
+            Mode::Fallback => NodeHealth::Fallback,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ShowConfig;
+    use crate::dmx::Universe;
+
+    const SHOW: &str = r#"
+        [[node]]
+        id = "a"
+        protocol = "osc"
+        address = "/a"
+        ttl_ms = 100
+        smoothing = 0.5
+        fallback = 0.2
+        fade_ms = 200
+        [[route]]
+        node = "a"
+        universe = 1
+        channels = [1, 2]
+        [[route]]
+        node = "a"
+        universe = 2
+        channels = [10, 10]
+        range = [255, 0]
+    "#;
+
+    const TICK: Duration = Duration::from_micros(16_667);
+    const A: NodeIdx = NodeIdx(0);
+
+    fn engine() -> (Engine, DmxFrame) {
+        let snap = Arc::new(ShowConfig::parse_and_compile(SHOW).unwrap());
+        let frame = DmxFrame::with_layout(1, &snap.universes);
+        (Engine::new(snap, 1), frame)
+    }
+
+    fn ch(frame: &DmxFrame, u: u16, c: usize) -> u8 {
+        frame.get(Universe::new(u).unwrap()).unwrap()[c - 1]
+    }
+
+    #[test]
+    fn boots_at_fallback() {
+        let (mut e, mut f) = engine();
+        e.tick(Duration::ZERO, &mut f);
+        assert_eq!(ch(&f, 1, 1), 51); // 0.2 * 255
+        assert_eq!(ch(&f, 2, 10), 204); // inverted
+        assert_eq!(e.node_health(A), Some(NodeHealth::Waiting));
+    }
+
+    #[test]
+    fn ema_is_exact_per_tick() {
+        let (mut e, mut f) = engine();
+        let mut t = Duration::ZERO;
+        e.ingest_sensor(1, A, 1.0, t);
+        // From fallback 0.2 with alpha 0.5 → 0.6, 0.8, 0.9, 0.95 ...
+        for expected in [0.6f32, 0.8, 0.9, 0.95] {
+            e.tick(t, &mut f);
+            assert!((e.node_output(A).unwrap() - expected).abs() < 1e-6);
+            t += TICK;
+            e.ingest_sensor(1, A, 1.0, t);
+        }
+        assert_eq!(e.node_health(A), Some(NodeHealth::Live));
+    }
+
+    #[test]
+    fn watchdog_crossfades_linearly_to_fallback() {
+        let (mut e, mut f) = engine();
+        let ms = Duration::from_millis;
+        // Converge to 1.0 with frequent packets.
+        for i in 0..60 {
+            e.ingest_sensor(1, A, 1.0, ms(i * 10));
+            e.tick(ms(i * 10), &mut f);
+        }
+        let last = ms(590);
+        assert!(e.node_output(A).unwrap() > 0.999);
+
+        // Within TTL: holds.
+        e.tick(last + ms(100), &mut f);
+        assert_eq!(e.node_health(A), Some(NodeHealth::Live));
+        // TTL expired at last+100; at last+200 we are halfway through a 200 ms fade.
+        e.tick(last + ms(200), &mut f);
+        assert_eq!(e.node_health(A), Some(NodeHealth::FailingOver));
+        let mid = e.node_output(A).unwrap();
+        assert!((mid - 0.6).abs() < 1e-3, "mid-fade = {mid}");
+        // Fade complete.
+        e.tick(last + ms(300), &mut f);
+        assert_eq!(e.node_health(A), Some(NodeHealth::Fallback));
+        assert_eq!(e.node_output(A), Some(0.2));
+        assert_eq!(ch(&f, 1, 1), 51);
+        assert_eq!(e.counters().failovers, 1);
+
+        // Recovery glides back via EMA from the fallback value.
+        e.ingest_sensor(1, A, 1.0, last + ms(310));
+        e.tick(last + ms(310), &mut f);
+        assert!((e.node_output(A).unwrap() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clamps_and_drops_stale_generation() {
+        let (mut e, mut f) = engine();
+        e.ingest_sensor(1, A, 7.0, Duration::ZERO);
+        e.ingest_sensor(99, A, 0.0, Duration::ZERO);
+        e.ingest_sensor(1, A, f32::NAN, Duration::ZERO);
+        e.tick(Duration::ZERO, &mut f);
+        let c = e.counters();
+        assert_eq!(
+            (
+                c.values_clamped,
+                c.events_stale_generation,
+                c.events_applied
+            ),
+            (1, 1, 1)
+        );
+        assert!((e.node_output(A).unwrap() - 0.6).abs() < 1e-6); // 0.2 → toward 1.0
+    }
+
+    #[test]
+    fn install_swaps_at_boundary_and_keeps_state_by_id() {
+        let (mut e, mut f) = engine();
+        for i in 0..60 {
+            e.ingest_sensor(1, A, 1.0, TICK * i);
+            e.tick(TICK * i, &mut f);
+        }
+        let before = e.node_output(A).unwrap();
+        let moved = SHOW
+            .replace("channels = [1, 2]", "channels = [5, 5]")
+            .replace("universe = 2", "universe = 7");
+        let snap = Arc::new(ShowConfig::parse_and_compile(&moved).unwrap());
+        e.install(snap, 2);
+        assert_eq!(
+            e.node_output(A).unwrap(),
+            before,
+            "state carried over by id"
+        );
+        // Old-generation events are rejected after the swap.
+        e.ingest_sensor(1, A, 0.0, TICK * 60);
+        assert_eq!(e.counters().events_stale_generation, 1);
+        e.ingest_sensor(2, A, 1.0, TICK * 60);
+        e.tick(TICK * 60, &mut f);
+        assert_eq!(f.layout_generation, 2);
+        assert_eq!(ch(&f, 1, 1), 0);
+        assert_eq!(ch(&f, 1, 5), 255);
+        assert!(f.get(Universe::new(7).unwrap()).is_some());
+        assert!(f.get(Universe::new(2).unwrap()).is_none());
+    }
+
+    #[test]
+    fn overlapping_routes_merge_htp() {
+        let show = r#"
+            [[node]]
+            id = "lo"
+            protocol = "osc"
+            address = "/lo"
+            ttl_ms = 1000
+            fallback = 0.2
+            [[node]]
+            id = "hi"
+            protocol = "osc"
+            address = "/hi"
+            ttl_ms = 1000
+            fallback = 0.8
+            [[route]]
+            node = "lo"
+            universe = 1
+            channels = [1, 4]
+            [[route]]
+            node = "hi"
+            universe = 1
+            channels = [3, 6]
+        "#;
+        let snap = Arc::new(ShowConfig::parse_and_compile(show).unwrap());
+        let mut f = DmxFrame::default();
+        let mut e = Engine::new(snap, 1);
+        e.tick(Duration::ZERO, &mut f);
+        assert_eq!(
+            &f.get(Universe::new(1).unwrap()).unwrap()[..7],
+            &[51, 51, 204, 204, 204, 204, 0]
+        );
+    }
+}
