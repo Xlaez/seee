@@ -93,13 +93,19 @@ impl Drop for Cable {
     }
 }
 
-/// Write `n` scripted frames into PTY B, ~10 ms apart.
-fn stream_n(port: &mut std::fs::File, n: u32, mut lines: impl FnMut(u32) -> Vec<u8>) {
+/// Write `n` scripted frames into PTY B, ~10 ms apart. Returns the instant
+/// of the last write (not of the trailing sleep, which can overshoot a lot).
+fn stream_n(port: &mut std::fs::File, n: u32, mut lines: impl FnMut(u32) -> Vec<u8>) -> Instant {
+    let mut last = Instant::now();
     for i in 0..n {
+        if i > 0 {
+            std::thread::sleep(ms(10));
+        }
         port.write_all(&lines(i)).expect("write PTY B");
         port.flush().unwrap();
-        std::thread::sleep(ms(10));
+        last = Instant::now();
     }
+    last
 }
 
 const FRAMES: u32 = 60;
@@ -203,7 +209,7 @@ fn serial_frames_drive_dmx_and_stopping_triggers_failover() {
     let long = [b'x'; 300];
     // A fixed script (not a fixed duration): host sleep precision varies
     // (macOS CI oversleeps), and exact counts make the assertions sharper.
-    stream_n(&mut port, FRAMES, |i| {
+    let t_stop = stream_n(&mut port, FRAMES, |i| {
         let mut l = b"sonar:0.75\r\n".to_vec();
         if i % 5 == 0 {
             l.extend_from_slice(junk[(i as usize / 5) % junk.len()]);
@@ -214,7 +220,6 @@ fn serial_frames_drive_dmx_and_stopping_triggers_failover() {
         }
         l
     });
-    let t_stop = Instant::now();
     std::thread::sleep(ms(TTL + FADE + 400));
 
     let artnet = artnet_packets(&art.finish());
