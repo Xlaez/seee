@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/show-core"]
+members = ["crates/show-core", "crates/show-daemon"]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 repository = "https://github.com/xlaez/seee"
 
 [workspace.dependencies]
