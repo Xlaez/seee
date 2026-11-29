@@ -80,9 +80,8 @@ impl LightingThread {
     }
 
     fn run(mut self) {
-        if crate::rt_priority::promote_current_thread() {
-            tracing::debug!("lighting thread promoted to real-time QoS");
-        }
+        let how = crate::rt_priority::promote_current_thread(self.pacer.period());
+        tracing::debug!("lighting thread scheduling: {how:?}");
         let mut artnet = ArtDmxEncoder::new();
         let mut sequence: u8 = 0;
         while self.running.load(Relaxed) {

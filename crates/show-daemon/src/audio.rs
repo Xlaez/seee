@@ -56,7 +56,7 @@ pub(crate) fn spawn(
     std::thread::Builder::new()
         .name("showrunner-audio".into())
         .spawn(move || {
-            crate::rt_priority::promote_current_thread();
+            crate::rt_priority::promote_current_thread(Duration::from_millis(10));
             while running.load(Relaxed) {
                 let n = backend.process(&mut commands);
                 stats::add(&stats.audio_commands, n);

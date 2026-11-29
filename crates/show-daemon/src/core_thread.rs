@@ -43,10 +43,9 @@ impl CoreThread {
 
     fn run(mut self) {
         let _ = &self.audio;
-        if crate::rt_priority::promote_current_thread() {
-            tracing::debug!("core thread promoted to real-time QoS");
-        }
         let period = self.engine.snapshot().tick_period();
+        let how = crate::rt_priority::promote_current_thread(period);
+        tracing::debug!("core thread scheduling: {how:?}");
         let mut deadline = Instant::now();
         while self.running.load(Relaxed) {
             // ---- frame boundary: snapshot swaps happen here and only here.
