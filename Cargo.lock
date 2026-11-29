@@ -405,6 +405,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossbeam-channel",
+ "libc",
  "rosc",
  "rtrb",
  "show-core",

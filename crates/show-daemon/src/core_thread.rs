@@ -43,6 +43,9 @@ impl CoreThread {
 
     fn run(mut self) {
         let _ = &self.audio;
+        if crate::rt_priority::promote_current_thread() {
+            tracing::debug!("core thread promoted to real-time QoS");
+        }
         let period = self.engine.snapshot().tick_period();
         let mut deadline = Instant::now();
         while self.running.load(Relaxed) {

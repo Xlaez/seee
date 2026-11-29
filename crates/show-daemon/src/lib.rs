@@ -12,6 +12,7 @@ pub mod audio;
 mod core_thread;
 mod io_osc;
 mod lighting;
+mod rt_priority;
 pub mod stats;
 
 use std::future::Future;
