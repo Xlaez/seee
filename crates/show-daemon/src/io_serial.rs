@@ -39,7 +39,10 @@ pub(crate) async fn run(
     let mut backoff = MIN_BACKOFF;
     let mut warned = false;
     loop {
-        match tokio_serial::new(path, cfg.baud_rate).open_native_async() {
+        // Baud is meaningless on a pseudo-terminal, and macOS rejects setting
+        // it there (IOSSIOSPEED → ENOTTY), so virtual ports open with 0.
+        let baud = if is_pty(path) { 0 } else { cfg.baud_rate };
+        match tokio_serial::new(path, baud).open_native_async() {
             Ok(port) => {
                 tracing::info!("serial {path} connected at {} baud", cfg.baud_rate);
                 stats::add(&stats.serial_connects, 1);
@@ -65,6 +68,17 @@ pub(crate) async fn run(
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// `true` if `path` resolves to a pseudo-terminal (e.g. a `socat` virtual
+/// cable): `/dev/pts/N` on Linux, `/dev/ttysNNN` on macOS.
+fn is_pty(path: &str) -> bool {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let real = real.to_string_lossy();
+    real.starts_with("/dev/pts/")
+        || (real.starts_with("/dev/ttys") && real[9..].bytes().all(|b| b.is_ascii_digit()))
 }
 
 async fn read_port(
@@ -105,5 +119,16 @@ async fn read_port(
             };
             crate::emit(events, stats, ev);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pty;
+
+    #[test]
+    fn real_devices_and_missing_paths_are_not_ptys() {
+        assert!(!is_pty("/definitely/not/a/device"));
+        assert!(!is_pty("/dev/null"));
     }
 }
