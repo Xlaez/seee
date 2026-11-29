@@ -113,6 +113,8 @@ fn start(serial_path: &Path, artnet: std::net::SocketAddr, ttl: u64, fade: u64) 
         baud_rate = 115200
         [[output.artnet]]
         target = "{artnet}"
+        [web]
+        bind = "127.0.0.1:0"
         [[node]]
         id = "sonar"
         protocol = "serial"

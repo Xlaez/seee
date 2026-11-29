@@ -9,7 +9,7 @@ macro_rules! stats {
         pub struct Stats { $($(#[$m])* pub $name: AtomicU64,)* }
 
         /// Plain copy of [`Stats`] at one instant.
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
         pub struct StatsSnapshot { $($(#[$m])* pub $name: u64,)* }
 
         impl Stats {

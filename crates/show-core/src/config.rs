@@ -34,6 +34,8 @@ pub struct ShowConfig {
     pub input: InputConfig,
     #[serde(default)]
     pub output: OutputConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(default, rename = "node")]
     pub nodes: Vec<NodeConfig>,
     #[serde(default, rename = "route")]
@@ -112,6 +114,41 @@ fn default_baud_rate() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct OscInputConfig {
     pub bind: SocketAddr,
+}
+
+/// Embedded browser control plane (HTTP + WebSocket telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    #[serde(default = "default_web_enabled")]
+    pub enabled: bool,
+    /// Listen address. Defaults to loopback; set `0.0.0.0:8080` to expose on
+    /// the LAN (there is no authentication yet).
+    #[serde(default = "default_web_bind")]
+    pub bind: SocketAddr,
+    /// WebSocket telemetry rate, `1..=30` Hz.
+    #[serde(default = "default_telemetry_hz")]
+    pub telemetry_hz: u32,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_web_enabled(),
+            bind: default_web_bind(),
+            telemetry_hz: default_telemetry_hz(),
+        }
+    }
+}
+
+fn default_web_enabled() -> bool {
+    true
+}
+fn default_web_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+fn default_telemetry_hz() -> u32 {
+    20
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -249,6 +286,7 @@ pub struct ShowSnapshot {
     pub serial: Vec<SerialInputConfig>,
     /// Serial sensor id → node, for the I/O plane.
     pub serial_addresses: HashMap<String, NodeIdx>,
+    pub web: WebConfig,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +340,7 @@ impl ShowSnapshot {
             && self.lighting_hz == other.lighting_hz
             && self.osc == other.osc
             && self.serial == other.serial
+            && self.web == other.web
             && self.artnet == other.artnet
             && self.sacn == other.sacn
     }
@@ -324,6 +363,7 @@ impl ShowConfig {
         if let Some(osc) = &mut self.input.osc {
             osc.bind = lo(osc.bind);
         }
+        self.web.bind = lo(self.web.bind);
         for a in &mut self.output.artnet {
             a.target = lo(a.target);
         }
@@ -518,6 +558,12 @@ impl ShowConfig {
             }
         }
 
+        if !(1..=30).contains(&self.web.telemetry_hz) {
+            errs.push(format!(
+                "web.telemetry_hz = {} must be within 1..=30",
+                self.web.telemetry_hz
+            ));
+        }
         for (i, sp) in self.input.serial.iter().enumerate() {
             if sp.path.trim().is_empty() {
                 errs.push(format!("input.serial #{}: path must not be empty", i + 1));
@@ -543,6 +589,7 @@ impl ShowConfig {
             osc_addresses,
             serial: self.input.serial.clone(),
             serial_addresses,
+            web: self.web,
         })
     }
 }
@@ -693,6 +740,13 @@ mod tests {
             "127.0.0.1:5568"
         );
         assert!(cfg.output.artnet[0].target.ip().is_loopback());
+        let mut exposed = ShowConfig::from_toml("[web]\nbind = \"0.0.0.0:8081\"\n").unwrap();
+        exposed = exposed.into_loopback();
+        assert_eq!(exposed.web.bind.to_string(), "127.0.0.1:8081");
+        assert_eq!(
+            ShowConfig::from_toml("").unwrap().web.bind.to_string(),
+            "127.0.0.1:8080"
+        );
     }
 
     #[test]

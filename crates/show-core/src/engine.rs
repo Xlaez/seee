@@ -14,9 +14,10 @@ use crate::dmx::DmxFrame;
 use crate::event::{ControlEvent, NodeIdx};
 
 /// Health of a sensor node as seen by the watchdog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NodeHealth {
     /// No packet received yet; output holds the fallback value.
+    #[default]
     Waiting,
     /// Packets arriving within TTL; output follows the smoothed input.
     Live,
@@ -223,13 +224,61 @@ impl Engine {
     }
 
     pub fn node_health(&self, node: NodeIdx) -> Option<NodeHealth> {
-        self.nodes.get(usize::from(node.0)).map(|s| match s.mode {
+        self.nodes.get(usize::from(node.0)).map(NodeState::health)
+    }
+
+    /// Fill `out` with the current per-node state for the control plane.
+    /// Allocation-free once `out` has been sized for this snapshot.
+    pub fn write_telemetry(&self, now: Duration, out: &mut Telemetry) {
+        out.generation = self.generation;
+        out.at = now;
+        if out.nodes.len() != self.nodes.len() {
+            out.nodes.resize(self.nodes.len(), NodeTelemetry::default());
+        }
+        for (dst, st) in out.nodes.iter_mut().zip(&self.nodes) {
+            *dst = NodeTelemetry {
+                health: st.health(),
+                value: st.output,
+                raw: st.raw,
+                since_last: st.last_seen.map(|t| now.saturating_sub(t)),
+            };
+        }
+    }
+}
+
+impl NodeState {
+    fn health(&self) -> NodeHealth {
+        match self.mode {
             Mode::Live => NodeHealth::Live,
             Mode::Fading { .. } => NodeHealth::FailingOver,
-            Mode::Fallback if s.last_seen.is_none() => NodeHealth::Waiting,
+            Mode::Fallback if self.last_seen.is_none() => NodeHealth::Waiting,
             Mode::Fallback => NodeHealth::Fallback,
-        })
+        }
     }
+}
+
+/// Per-node state as reported to the control plane.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeTelemetry {
+    pub health: NodeHealth,
+    /// Current (smoothed / faded) output value, `0.0..=1.0`.
+    pub value: f32,
+    /// Last raw (clamped) input value.
+    pub raw: f32,
+    /// Time since the last packet, `None` if none received yet.
+    pub since_last: Option<Duration>,
+}
+
+/// A point-in-time copy of engine state, published by the core thread at
+/// `web.telemetry_hz` through a triple buffer. Indices in `nodes` follow the
+/// snapshot of `generation`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Telemetry {
+    pub generation: u64,
+    /// Engine time of the sample.
+    pub at: Duration,
+    pub nodes: Vec<NodeTelemetry>,
+    pub frame: DmxFrame,
 }
 
 #[cfg(test)]
@@ -375,6 +424,31 @@ mod tests {
         assert_eq!(ch(&f, 1, 5), 255);
         assert!(f.get(Universe::new(7).unwrap()).is_some());
         assert!(f.get(Universe::new(2).unwrap()).is_none());
+    }
+
+    #[test]
+    fn telemetry_reports_health_value_and_age() {
+        let (mut e, mut f) = engine();
+        let mut t = Telemetry::default();
+        e.write_telemetry(Duration::ZERO, &mut t);
+        assert_eq!(t.nodes[0].health, NodeHealth::Waiting);
+        assert_eq!(t.nodes[0].since_last, None);
+
+        e.ingest_sensor(1, A, 1.0, Duration::from_millis(10));
+        e.tick(Duration::from_millis(15), &mut f);
+        e.write_telemetry(Duration::from_millis(40), &mut t);
+        assert_eq!(t.generation, 1);
+        assert_eq!(t.nodes[0].health, NodeHealth::Live);
+        assert_eq!(t.nodes[0].raw, 1.0);
+        assert!((t.nodes[0].value - 0.6).abs() < 1e-6);
+        assert_eq!(t.nodes[0].since_last, Some(Duration::from_millis(30)));
+
+        let mut copy = DmxFrame::default();
+        copy.copy_from(&f);
+        assert_eq!(copy, f);
+        f.universes[0].data[0] = 9;
+        copy.copy_from(&f);
+        assert_eq!(copy.universes[0].data[0], 9);
     }
 
     #[test]

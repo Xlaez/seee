@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use show_core::protocol::{artnet::ArtDmxEncoder, sacn::SacnEncoder};
-use show_core::{DmxFrame, Engine, NodeIdx, Pacer, ShowConfig};
+use show_core::{DmxFrame, Engine, NodeIdx, Pacer, ShowConfig, Telemetry};
 
 struct Counting;
 
@@ -90,6 +90,10 @@ fn engine_tick_and_encoders_do_not_allocate() {
     let mut art = ArtDmxEncoder::new();
     let mut sacn = SacnEncoder::new([7; 16], "zero-alloc", 100);
     let mut pacer = Pacer::new(44);
+    // Telemetry buffers are sized once per snapshot (outside the RT path).
+    let mut telemetry = Telemetry::default();
+    engine.write_telemetry(Duration::ZERO, &mut telemetry);
+    telemetry.frame.copy_from(&frame);
     let tick = Duration::from_micros(16_667);
 
     let n = count_allocs(|| {
@@ -102,6 +106,10 @@ fn engine_tick_and_encoders_do_not_allocate() {
             }
             engine.ingest_sensor(1, NodeIdx(1), 0.5, now);
             engine.tick(now, &mut frame);
+            if i % 3 == 0 {
+                engine.write_telemetry(now, &mut telemetry);
+                telemetry.frame.copy_from(&frame);
+            }
             if pacer.try_fire(now) {
                 for u in &frame.universes {
                     sent += art

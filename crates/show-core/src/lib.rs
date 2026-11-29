@@ -14,6 +14,6 @@ pub mod protocol;
 
 pub use config::{ConfigError, ShowConfig, ShowSnapshot};
 pub use dmx::{DmxFrame, SLOTS, Universe};
-pub use engine::{Engine, NodeHealth};
+pub use engine::{Engine, NodeHealth, NodeTelemetry, Telemetry};
 pub use event::{AudioCommand, ControlEvent, NodeIdx};
 pub use pacing::Pacer;

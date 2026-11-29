@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use show_core::{ShowConfig, ShowSnapshot};
-use show_daemon::Daemon;
+use show_daemon::{Daemon, DaemonOptions, audio::NullAudio};
 use tracing_subscriber::EnvFilter;
 
 /// Headless, local-first live show controller.
@@ -37,14 +37,14 @@ enum Command {
     },
 }
 
-fn load(path: &PathBuf, dry_run: bool) -> anyhow::Result<ShowSnapshot> {
+fn load(path: &PathBuf, dry_run: bool) -> anyhow::Result<(ShowSnapshot, String)> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut cfg = ShowConfig::from_toml(&text)?;
     if dry_run {
         cfg = cfg.into_loopback();
     }
-    Ok(cfg.compile()?)
+    Ok((cfg.compile()?, text))
 }
 
 fn summarize(s: &ShowSnapshot) {
@@ -55,6 +55,15 @@ fn summarize(s: &ShowSnapshot) {
     );
     if let Some(osc) = &s.osc {
         println!("osc in:    {}", osc.bind);
+    }
+    for p in &s.serial {
+        println!("serial in: {} @ {} baud", p.path, p.baud_rate);
+    }
+    if s.web.enabled {
+        println!(
+            "web:       http://{} (telemetry {} Hz)",
+            s.web.bind, s.web.telemetry_hz
+        );
     }
     for a in &s.artnet {
         println!("art-net:   {}", a.target);
@@ -96,7 +105,7 @@ fn main() -> anyhow::Result<()> {
 
     match Cli::parse().command {
         Command::Check { show } => {
-            let snap = load(&show, false)?;
+            let (snap, _) = load(&show, false)?;
             summarize(&snap);
             println!("ok");
         }
@@ -105,12 +114,17 @@ fn main() -> anyhow::Result<()> {
             dry_run,
             stats_every,
         } => {
-            let snap = load(&show, dry_run)?;
+            let (snap, source) = load(&show, dry_run)?;
             summarize(&snap);
             if dry_run {
                 tracing::info!("dry run: all endpoints forced to 127.0.0.1");
             }
-            let daemon = Daemon::start(snap)?;
+            let options = DaemonOptions {
+                source: Some(source),
+                loopback: dry_run,
+                ..Default::default()
+            };
+            let daemon = Daemon::start_with(snap, options, Box::new(NullAudio))?;
             daemon.block_on(async {
                 let mut tick = tokio::time::interval(Duration::from_secs(stats_every.max(1)));
                 tick.tick().await;

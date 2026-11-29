@@ -26,6 +26,8 @@ fn show(artnet: SocketAddr, sacn: SocketAddr, body: &str) -> ShowSnapshot {
         target = "{sacn}"
         priority = 150
         source_name = "loopback"
+        [web]
+        bind = "127.0.0.1:0"
         {body}
         "#
     );
@@ -425,7 +427,7 @@ fn snapshot_install_swaps_routes_without_glitching() {
     let route = |u: u16, ch: u16| {
         format!("[[route]]\nnode = \"dist\"\nuniverse = {u}\nchannels = [{ch}, {ch}]\n")
     };
-    let mut daemon =
+    let daemon =
         Daemon::start(show(art.addr, sac.addr, &format!("{node}{}", route(1, 1)))).unwrap();
     let osc = OscSender::new(daemon.osc_addr().unwrap());
 

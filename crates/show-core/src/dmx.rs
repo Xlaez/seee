@@ -107,6 +107,22 @@ impl DmxFrame {
             }));
     }
 
+    /// Copy `src` into `self`, reusing this frame's allocation. Allocates only
+    /// if the universe layout differs (i.e. after a snapshot install).
+    pub fn copy_from(&mut self, src: &DmxFrame) {
+        if self.layout_generation != src.layout_generation
+            || self.universes.len() != src.universes.len()
+        {
+            self.layout_generation = src.layout_generation;
+            self.universes.clone_from(&src.universes);
+            return;
+        }
+        for (dst, s) in self.universes.iter_mut().zip(&src.universes) {
+            dst.universe = s.universe;
+            dst.data = s.data;
+        }
+    }
+
     /// Look up a universe's data (test/telemetry helper; linear scan).
     pub fn get(&self, universe: Universe) -> Option<&[u8; SLOTS]> {
         self.universes

@@ -19,6 +19,13 @@ lighting_hz = 44   # hard-capped at 44 (DMX512-A ceiling)
 [input.osc]
 bind = "127.0.0.1:9000"
 
+# Browser dashboard: live sensor health, DMX monitor, show-file hot-swap.
+# Loopback by default. There is no authentication yet, so only expose it
+# (e.g. "0.0.0.0:8080") on a trusted show network.
+[web]
+bind         = "127.0.0.1:8080"
+telemetry_hz = 20               # WebSocket update rate, 1..=30
+
 # ESP32/Arduino over USB serial: newline-delimited `<sensor_id>:<value>` frames,
 # e.g. `Serial.printf("sonar:%.3f\n", reading);`. Unplugging the cable fails the
 # affected nodes over; the port is reopened automatically when it comes back.

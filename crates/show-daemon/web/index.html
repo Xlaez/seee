@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>showrunner</title>
+<style>
+  :root {
+    --bg: #f5f5f2; --panel: #ffffff; --ink: #1c1d1f; --muted: #6b6e75; --line: #e2e2dc;
+    --accent: #2f6fd6; --ok: #1f8a4c; --warn: #c27a06; --bad: #c2392b; --idle: #8a8d94;
+    --bar: #2f6fd6; --bar-bg: #eceee9; --code-bg: #fbfbf9;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111214; --panel: #1a1b1e; --ink: #e8e8e6; --muted: #9a9ca3; --line: #2a2c30;
+      --accent: #6ea2ff; --ok: #3fbf74; --warn: #e6a23c; --bad: #ef6b5b; --idle: #73767d;
+      --bar: #6ea2ff; --bar-bg: #23252a; --code-bg: #15161a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center;
+    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+    position: sticky; top: 0; z-index: 2;
+  }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
+  header .show { font-weight: 600; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+    border: 1px solid var(--line); border-radius: 999px; font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); }
+  .stats { margin-left: auto; display: flex; flex-wrap: wrap; gap: 14px; font: 12px var(--mono); color: var(--muted); }
+  .stats b { color: var(--ink); font-weight: 600; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px; display: grid; gap: 20px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+  section > h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: grid; gap: 8px; }
+  .card .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card .id { font-weight: 600; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; text-transform: uppercase; letter-spacing: .04em; color: #fff; background: var(--idle); }
+  .badge.online { background: var(--ok); } .badge.failover { background: var(--warn); }
+  .meter { height: 8px; background: var(--bar-bg); border-radius: 4px; overflow: hidden; }
+  .meter > i { display: block; height: 100%; width: 0; background: var(--bar); transition: width 60ms linear; }
+  .meta { display: flex; justify-content: space-between; font: 12px var(--mono); color: var(--muted); }
+  .empty { color: var(--muted); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .tabs button { font: 12px var(--mono); }
+  button {
+    font: 13px var(--sans); color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  button.active, button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .6; cursor: default; }
+  .dmx-wrap { position: relative; }
+  canvas { width: 100%; display: block; border-radius: 6px; background: var(--bar-bg); }
+  .readout { font: 12px var(--mono); color: var(--muted); margin-top: 8px; min-height: 1.4em; }
+  textarea {
+    width: 100%; min-height: 360px; resize: vertical; font: 13px/1.5 var(--mono); color: var(--ink);
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; padding: 12px; tab-size: 2;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .result { margin-top: 10px; font-size: 13px; }
+  .result.ok { color: var(--ok); }
+  .result.err { color: var(--bad); }
+  .result ul { margin: 6px 0 0; padding-left: 18px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
+  @media (max-width: 600px) { header, main { padding: 12px 16px; } .stats { margin-left: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>showrunner</h1>
+  <span class="show" id="show">—</span>
+  <span class="pill">gen <b id="gen">—</b></span>
+  <span class="pill"><span class="dot" id="conn-dot"></span><span id="conn">connecting</span></span>
+  <div class="stats" id="stats"></div>
+</header>
+<main>
+  <section>
+    <h2>Sensors</h2>
+    <div class="grid" id="nodes"><div class="empty">No telemetry yet.</div></div>
+  </section>
+  <section>
+    <h2>DMX monitor</h2>
+    <div class="tabs" id="tabs"></div>
+    <div class="dmx-wrap"><canvas id="dmx" height="256"></canvas></div>
+    <div class="readout" id="readout">Hover a bar to read a channel.</div>
+  </section>
+  <section>
+    <h2>Show file</h2>
+    <textarea id="editor" spellcheck="false" aria-label="show.toml editor"></textarea>
+    <div class="row">
+      <button class="primary" id="apply">Apply hot-swap</button>
+      <button id="revert">Revert to live</button>
+      <span class="hint">Ctrl/⌘ + Enter to apply. Inputs, outputs and engine rates need a restart.</span>
+    </div>
+    <div class="result" id="result" role="status" aria-live="polite"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const COLS = 64, ROWS = 8; // 512 channels
+let latest = null, selected = null, dirty = false, hover = -1;
+
+// ---------- telemetry over WebSocket (auto-reconnect) ----------
+function connect(delay = 500) {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onopen = () => { setConn(true); delay = 500; };
+  ws.onmessage = (ev) => { latest = JSON.parse(ev.data); render(latest); };
+  ws.onclose = () => { setConn(false); setTimeout(() => connect(Math.min(delay * 2, 5000)), delay); };
+  ws.onerror = () => ws.close();
+}
+function setConn(up) {
+  $("conn").textContent = up ? "live" : "reconnecting";
+  $("conn-dot").className = "dot " + (up ? "ok" : "bad");
+}
+
+// ---------- rendering ----------
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const cards = new Map();
+
+function render(t) {
+  $("show").textContent = t.show;
+  $("gen").textContent = t.generation;
+  const s = t.stats;
+  $("stats").innerHTML = "";
+  for (const [k, v] of [["frames", s.lighting_frames], ["events", s.events_sent], ["dropped", s.events_dropped],
+                        ["failovers", s.failovers], ["serial bad", s.serial_malformed], ["send err", s.send_errors]]) {
+    const span = el("span"); span.append(k + " "); span.append(el("b", null, v)); $("stats").append(span);
+  }
+  renderNodes(t.nodes);
+  renderTabs(t.universes);
+  dirty = true;
+}
+
+function renderNodes(nodes) {
+  const box = $("nodes");
+  const ids = new Set(nodes.map((n) => n.id));
+  for (const [id, c] of cards) if (!ids.has(id)) { c.root.remove(); cards.delete(id); }
+  if (!nodes.length) { box.replaceChildren(el("div", "empty", "No sensor nodes in this show.")); cards.clear(); return; }
+  box.querySelector(".empty")?.remove();
+  for (const n of nodes) {
+    let c = cards.get(n.id);
+    if (!c) {
+      c = { root: el("div", "card"), badge: el("span", "badge"), fill: el("i"), value: el("span"), age: el("span") };
+      const top = el("div", "top"); top.append(el("span", "id", n.id), c.badge);
+      const meter = el("div", "meter"); meter.append(c.fill);
+      const meta = el("div", "meta"); meta.append(c.value, c.age);
+      c.root.append(top, meter, meta, el("div", "meta", n.protocol));
+      box.append(c.root); cards.set(n.id, c);
+    }
+    c.badge.className = "badge " + n.status;
+    c.badge.textContent = n.health === "failing_over" ? "failing over" : n.status;
+    c.fill.style.width = (n.value * 100).toFixed(1) + "%";
+    c.value.textContent = `out ${n.value.toFixed(3)} · raw ${n.raw.toFixed(3)}`;
+    c.age.textContent = n.since_last_ms == null ? "never seen" : fmtAge(n.since_last_ms);
+  }
+}
+const fmtAge = (ms) => ms < 1000 ? `${ms} ms ago` : `${(ms / 1000).toFixed(1)} s ago`;
+
+function renderTabs(universes) {
+  const tabs = $("tabs");
+  const have = universes.map((u) => u.universe);
+  if (!have.includes(selected)) selected = have[0] ?? null;
+  if (tabs.dataset.key !== have.join(",")) {
+    tabs.dataset.key = have.join(",");
+    tabs.replaceChildren(...have.map((u) => {
+      const b = el("button", null, `U${u}`); b.onclick = () => { selected = u; markTabs(); dirty = true; }; return b;
+    }));
+    if (!have.length) tabs.append(el("span", "empty", "No universes routed."));
+  }
+  markTabs();
+}
+function markTabs() { for (const b of $("tabs").querySelectorAll("button")) b.classList.toggle("active", b.textContent === `U${selected}`); }
+
+// ---------- DMX bar monitor (canvas, redrawn at most once per frame) ----------
+const canvas = $("dmx"), ctx = canvas.getContext("2d");
+function draw() {
+  requestAnimationFrame(draw);
+  if (!dirty) return;
+  dirty = false;
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = 256;
+  if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = h * dpr; canvas.style.height = h + "px"; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const css = getComputedStyle(document.documentElement);
+  const u = latest?.universes.find((x) => x.universe === selected);
+  const cw = w / COLS, rh = h / ROWS;
+  for (let i = 0; i < 512; i++) {
+    const v = u ? u.channels[i] : 0, x = (i % COLS) * cw, y = Math.floor(i / COLS) * rh;
+    ctx.fillStyle = i === hover ? css.getPropertyValue("--warn") : css.getPropertyValue("--bar");
+    const bh = (rh - 3) * v / 255;
+    ctx.fillRect(x + 0.5, y + rh - 1.5 - bh, Math.max(cw - 1, 1), bh);
+  }
+  if (hover >= 0) $("readout").textContent = `U${selected ?? "—"} · ch ${hover + 1} = ${u ? u.channels[hover] : 0}`;
+}
+canvas.addEventListener("mousemove", (e) => {
+  const r = canvas.getBoundingClientRect();
+  const col = Math.floor((e.clientX - r.left) / (r.width / COLS)), row = Math.floor((e.clientY - r.top) / (r.height / ROWS));
+  hover = Math.min(Math.max(row * COLS + col, 0), 511); dirty = true;
+});
+canvas.addEventListener("mouseleave", () => { hover = -1; dirty = true; $("readout").textContent = "Hover a bar to read a channel."; });
+window.addEventListener("resize", () => { dirty = true; });
+
+// ---------- show file editor ----------
+async function loadShow() {
+  const r = await fetch("/api/show");
+  $("editor").value = r.ok ? await r.text() : "# Show source unavailable (daemon started without a show file).\n";
+}
+async function apply() {
+  const btn = $("apply"), out = $("result");
+  btn.disabled = true; out.className = "result"; out.textContent = "Applying…";
+  try {
+    const r = await fetch("/api/show", { method: "POST", headers: { "Content-Type": "text/plain" }, body: $("editor").value });
+    const body = await r.json();
+    if (body.ok) {
+      out.className = "result ok"; out.textContent = `Applied “${body.show}” as generation ${body.generation}.`;
+    } else {
+      out.className = "result err";
+      const title = { parse: "TOML parse error", validation: "Validation failed", requires_restart: "Restart required", unavailable: "Engine unavailable" }[body.kind] || "Rejected";
+      out.replaceChildren(document.createTextNode(`${title}. The live show is unchanged.`));
+      const ul = el("ul"); for (const e of body.errors) ul.append(el("li", null, e)); out.append(ul);
+    }
+  } catch (e) {
+    out.className = "result err"; out.textContent = "Request failed: " + e;
+  } finally { btn.disabled = false; }
+}
+$("apply").onclick = apply;
+$("revert").onclick = () => { loadShow(); $("result").textContent = ""; };
+$("editor").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); apply(); }
+  if (e.key === "Tab") { e.preventDefault(); const t = e.target, p = t.selectionStart; t.setRangeText("  ", p, t.selectionEnd, "end"); }
+});
+
+connect(); loadShow(); requestAnimationFrame(draw);
+</script>
+</body>
+</html>
