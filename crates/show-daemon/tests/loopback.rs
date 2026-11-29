@@ -157,7 +157,10 @@ fn osc_to_artnet_and_sacn_translates_universes_and_smooths() {
             (150, "loopback", 0)
         );
     }
-    assert!(stats.events_sent >= 200, "{stats:?}");
+    // Every OSC datagram became an event (dist + bundled lux per datagram).
+    // The sender's own pacing varies by host, so don't assume a count.
+    assert!(stats.osc_packets >= 20, "{stats:?}");
+    assert_eq!(stats.events_sent, stats.osc_packets, "{stats:?}");
     assert_eq!(stats.events_dropped, 0, "{stats:?}");
     assert_eq!(stats.send_errors, 0, "{stats:?}");
 }
