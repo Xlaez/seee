@@ -194,5 +194,6 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 MIDI (`midir`) and MQTT (`rumqttc`) ingestion;
 ArtPoll discovery; sACN sync, change-detection and keep-alive modes; noise
 (out-of-bounds) failover; the kira audio backend; web UI authentication; OS real-time thread priority
-on Linux and Windows (macOS threads already opt out of timer coalescing); Phase 2 wgpu
+on Linux and Windows (macOS RT threads already use the Mach
+time-constraint policy; see `show-daemon/src/rt_priority.rs`); Phase 2 wgpu
 compositor and pixel sampling.
