@@ -145,6 +145,42 @@ fn engine_tick_and_encoders_do_not_allocate() {
 }
 
 #[test]
+fn art_net_discovery_wire_path_does_not_allocate() {
+    use show_core::protocol::artnet::{
+        NodeAdvert, encode_art_poll, encode_art_poll_reply, is_art_poll, parse_art_poll_reply,
+    };
+    let advert = NodeAdvert {
+        ip: [10, 0, 0, 7],
+        port: 6454,
+        short_name: "node",
+        long_name: "a node",
+        net_switch: 0,
+        sub_switch: 1,
+        outputs: &[0, 1, 2, 3],
+        bind_index: 0,
+    };
+    let reply = encode_art_poll_reply(&advert);
+    let n = count_allocs(|| {
+        let mut total = 0u32;
+        for _ in 0..100 {
+            let poll = encode_art_poll();
+            assert!(is_art_poll(&poll));
+            let r = parse_art_poll_reply(&reply).unwrap();
+            total += r
+                .output_universes()
+                .map(|u| u32::from(u.get()))
+                .sum::<u32>();
+            let _ = encode_art_poll_reply(&advert);
+        }
+        assert!(total > 0);
+    });
+    assert_eq!(
+        n, 0,
+        "ArtPoll/ArtPollReply path performed {n} heap (de)allocations"
+    );
+}
+
+#[test]
 fn counter_detects_allocations() {
     // Guards against the main test passing vacuously.
     assert!(count_allocs(|| drop(std::hint::black_box(vec![1u8; 64]))) >= 2);
