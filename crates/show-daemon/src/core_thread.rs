@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
-use show_core::{AudioCommand, ControlEvent, DmxFrame, Engine, ShowSnapshot};
+use show_core::{AudioCommand, ControlEvent, DmxFrame, Engine, ShowSnapshot, Telemetry};
 
 use crate::stats::{self, Stats};
 
@@ -27,6 +27,10 @@ pub(crate) struct CoreThread {
     pub events: Receiver<ControlEvent>,
     pub commands: Receiver<CoreCommand>,
     pub frames: triple_buffer::Input<DmxFrame>,
+    /// Latest-wins telemetry for the web plane; never blocks the core.
+    pub telemetry: triple_buffer::Input<Telemetry>,
+    /// Publish telemetry every N ticks (tick_hz / telemetry_hz).
+    pub telemetry_every: u64,
     /// Reserved for audio cues (no cue emits audio in Milestone 0).
     pub audio: rtrb::Producer<AudioCommand>,
     pub stats: Arc<Stats>,
@@ -68,6 +72,13 @@ impl CoreThread {
             let now = Instant::now();
             self.engine
                 .tick(now - self.epoch, self.frames.input_buffer_mut());
+            let ticks = self.engine.counters().ticks;
+            if ticks.is_multiple_of(self.telemetry_every) {
+                let t = self.telemetry.input_buffer_mut();
+                self.engine.write_telemetry(now - self.epoch, t);
+                t.frame.copy_from(self.frames.input_buffer());
+                self.telemetry.publish();
+            }
             self.frames.publish();
 
             let c = self.engine.counters();

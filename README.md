@@ -6,9 +6,10 @@ lighting (Art-Net 4 and sACN/E1.31) and audio. It runs on a Raspberry Pi, an
 N100 mini-PC, macOS or Windows. It has no license dongles, no output caps and
 no universe limits.
 
-> **Status: Milestone 0.** The OSC → smoothing/watchdog → 44 Hz Art-Net and
-> sACN path works end to end and is verified by loopback tests. The web UI,
-> audio playback and the other inputs are not built yet.
+> **Status: Milestone 1.** OSC and USB-serial sensors feed smoothing and a
+> watchdog, which drive Art-Net and sACN at 44 Hz. A browser dashboard shows
+> live telemetry and lets you hot-swap the show file. Audio playback, MIDI
+> and MQTT are not built yet.
 
 ## Quickstart (no hardware needed)
 
@@ -27,6 +28,8 @@ Then send a sensor value and watch the output in
 python3 -c "from pythonosc.udp_client import SimpleUDPClient as C; C('127.0.0.1', 9000).send_message('/sensor/ultrasonic_1', 0.8)"
 ```
 
+Open <http://127.0.0.1:8080> for the dashboard: sensor health, a live
+512-channel DMX monitor, and a show-file editor that hot-swaps on Apply.
 Stop sending, and after `ttl_ms` the light crossfades to the node's
 `fallback` value.
 
@@ -44,3 +47,12 @@ cargo test --workspace
 ```
 
 Architecture, invariants and contribution rules are in [AGENTS.md](AGENTS.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.

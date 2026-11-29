@@ -19,6 +19,20 @@ lighting_hz = 44   # hard-capped at 44 (DMX512-A ceiling)
 [input.osc]
 bind = "127.0.0.1:9000"
 
+# Browser dashboard: live sensor health, DMX monitor, show-file hot-swap.
+# Loopback by default. There is no authentication yet, so only expose it
+# (e.g. "0.0.0.0:8080") on a trusted show network.
+[web]
+bind         = "127.0.0.1:8080"
+telemetry_hz = 20               # WebSocket update rate, 1..=30
+
+# ESP32/Arduino over USB serial: newline-delimited `<sensor_id>:<value>` frames,
+# e.g. `Serial.printf("sonar:%.3f\n", reading);`. Unplugging the cable fails the
+# affected nodes over; the port is reopened automatically when it comes back.
+# [[input.serial]]
+# path      = "/dev/ttyUSB0"     # macOS: /dev/cu.usbserial-XXXX, Windows: COM3
+# baud_rate = 115200
+
 [[output.artnet]]
 target = "127.0.0.1:6454"   # unicast to an Art-Net node
 
@@ -47,6 +61,15 @@ ttl_ms    = 1000
 smoothing = 0.1
 fallback  = 0.3                      # keep a soft glow if the sensor dies
 fade_ms   = 3000
+
+# [[node]]
+# id        = "sonar"
+# protocol  = "serial"
+# address   = "sonar"            # sensor id in the frame; defaults to `id`
+# ttl_ms    = 300
+# smoothing = 0.3
+# fallback  = 0.0
+# fade_ms   = 1000
 
 # --- Routes: normalized node value -> DMX channels --------------------------
 

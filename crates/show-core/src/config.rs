@@ -34,6 +34,8 @@ pub struct ShowConfig {
     pub input: InputConfig,
     #[serde(default)]
     pub output: OutputConfig,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(default, rename = "node")]
     pub nodes: Vec<NodeConfig>,
     #[serde(default, rename = "route")]
@@ -90,12 +92,63 @@ fn default_lighting_hz() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct InputConfig {
     pub osc: Option<OscInputConfig>,
+    /// Newline-delimited `<sensor_id>:<value>` serial ports (ESP32/Arduino).
+    #[serde(default)]
+    pub serial: Vec<SerialInputConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerialInputConfig {
+    /// Device path, e.g. `/dev/ttyUSB0`, `/dev/cu.usbserial-0001`, `COM3`.
+    pub path: String,
+    #[serde(default = "default_baud_rate")]
+    pub baud_rate: u32,
+}
+
+fn default_baud_rate() -> u32 {
+    115_200
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OscInputConfig {
     pub bind: SocketAddr,
+}
+
+/// Embedded browser control plane (HTTP + WebSocket telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    #[serde(default = "default_web_enabled")]
+    pub enabled: bool,
+    /// Listen address. Defaults to loopback; set `0.0.0.0:8080` to expose on
+    /// the LAN (there is no authentication yet).
+    #[serde(default = "default_web_bind")]
+    pub bind: SocketAddr,
+    /// WebSocket telemetry rate, `1..=30` Hz.
+    #[serde(default = "default_telemetry_hz")]
+    pub telemetry_hz: u32,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_web_enabled(),
+            bind: default_web_bind(),
+            telemetry_hz: default_telemetry_hz(),
+        }
+    }
+}
+
+fn default_web_enabled() -> bool {
+    true
+}
+fn default_web_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+fn default_telemetry_hz() -> u32 {
+    20
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -159,7 +212,8 @@ impl fmt::Display for Protocol {
 pub struct NodeConfig {
     pub id: String,
     pub protocol: Protocol,
-    /// Protocol address (OSC path for `osc`).
+    /// Protocol address: OSC path for `osc`; sensor id in `<id>:<value>`
+    /// frames for `serial` (defaults to the node `id`).
     pub address: Option<String>,
     /// Heartbeat TTL: no packet for longer than this ⇒ failover.
     pub ttl_ms: u64,
@@ -229,6 +283,10 @@ pub struct ShowSnapshot {
     pub universes: Vec<Universe>,
     /// OSC address → node, for the I/O plane.
     pub osc_addresses: HashMap<String, NodeIdx>,
+    pub serial: Vec<SerialInputConfig>,
+    /// Serial sensor id → node, for the I/O plane.
+    pub serial_addresses: HashMap<String, NodeIdx>,
+    pub web: WebConfig,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +339,8 @@ impl ShowSnapshot {
         self.tick_hz == other.tick_hz
             && self.lighting_hz == other.lighting_hz
             && self.osc == other.osc
+            && self.serial == other.serial
+            && self.web == other.web
             && self.artnet == other.artnet
             && self.sacn == other.sacn
     }
@@ -303,6 +363,7 @@ impl ShowConfig {
         if let Some(osc) = &mut self.input.osc {
             osc.bind = lo(osc.bind);
         }
+        self.web.bind = lo(self.web.bind);
         for a in &mut self.output.artnet {
             a.target = lo(a.target);
         }
@@ -337,6 +398,7 @@ impl ShowConfig {
         // --- nodes
         let mut ids: HashMap<&str, NodeIdx> = HashMap::new();
         let mut osc_addresses = HashMap::new();
+        let mut serial_addresses = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
         if self.nodes.len() > usize::from(u16::MAX) {
             errs.push("too many nodes".into());
@@ -360,8 +422,25 @@ impl ShowConfig {
                     Some(a) => errs.push(format!("{at}: OSC address `{a}` must start with `/`")),
                     None => errs.push(format!("{at}: protocol `osc` requires `address`")),
                 },
+                Protocol::Serial => {
+                    let a = n.address.as_deref().unwrap_or(&n.id);
+                    if a.is_empty() || a.contains(':') || a.chars().any(char::is_whitespace) {
+                        errs.push(format!(
+                            "{at}: serial sensor id `{a}` must be non-empty, without `:` or whitespace"
+                        ));
+                    } else if serial_addresses.insert(a.to_owned(), idx).is_some() {
+                        errs.push(format!(
+                            "{at}: serial sensor id `{a}` is used by another node"
+                        ));
+                    }
+                    if self.input.serial.is_empty() {
+                        errs.push(format!(
+                            "{at}: protocol `serial` requires at least one [[input.serial]]"
+                        ));
+                    }
+                }
                 p => errs.push(format!(
-                    "{at}: protocol `{p}` is not implemented yet (Milestone 0 supports `osc`)"
+                    "{at}: protocol `{p}` is not implemented yet (supported: `osc`, `serial`)"
                 )),
             }
             if n.ttl_ms == 0 {
@@ -479,6 +558,21 @@ impl ShowConfig {
             }
         }
 
+        if !(1..=30).contains(&self.web.telemetry_hz) {
+            errs.push(format!(
+                "web.telemetry_hz = {} must be within 1..=30",
+                self.web.telemetry_hz
+            ));
+        }
+        for (i, sp) in self.input.serial.iter().enumerate() {
+            if sp.path.trim().is_empty() {
+                errs.push(format!("input.serial #{}: path must not be empty", i + 1));
+            }
+            if sp.baud_rate == 0 {
+                errs.push(format!("input.serial #{}: baud_rate must be > 0", i + 1));
+            }
+        }
+
         if !errs.is_empty() {
             return Err(ConfigError::Invalid(errs));
         }
@@ -493,6 +587,9 @@ impl ShowConfig {
             routes,
             universes,
             osc_addresses,
+            serial: self.input.serial.clone(),
+            serial_addresses,
+            web: self.web,
         })
     }
 }
@@ -594,6 +691,42 @@ mod tests {
     }
 
     #[test]
+    fn serial_nodes_default_to_id_and_need_a_port() {
+        let ok = r#"
+            [[input.serial]]
+            path = "/dev/ttyUSB0"
+            [[node]]
+            id = "sonar"
+            protocol = "serial"
+            ttl_ms = 500
+            [[node]]
+            id = "lidar"
+            protocol = "serial"
+            address = "L1"
+            ttl_ms = 500
+        "#;
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!(s.serial[0].baud_rate, 115_200);
+        assert_eq!(s.serial_addresses["sonar"], NodeIdx(0));
+        assert_eq!(s.serial_addresses["L1"], NodeIdx(1));
+
+        let no_port = "[[node]]\nid = \"x\"\nprotocol = \"serial\"\nttl_ms = 5\n";
+        let err = ShowConfig::parse_and_compile(no_port)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("requires at least one [[input.serial]]"),
+            "{err}"
+        );
+
+        let bad_id = ok.replace("address = \"L1\"", "address = \"a:b\"");
+        let err = ShowConfig::parse_and_compile(&bad_id)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("without `:`"), "{err}");
+    }
+
+    #[test]
     fn rejects_unknown_fields() {
         let err = ShowConfig::from_toml("[engine]\ntick_hz = 60\nbogus = 1\n").unwrap_err();
         assert!(err.to_string().contains("bogus"));
@@ -607,6 +740,13 @@ mod tests {
             "127.0.0.1:5568"
         );
         assert!(cfg.output.artnet[0].target.ip().is_loopback());
+        let mut exposed = ShowConfig::from_toml("[web]\nbind = \"0.0.0.0:8081\"\n").unwrap();
+        exposed = exposed.into_loopback();
+        assert_eq!(exposed.web.bind.to_string(), "127.0.0.1:8081");
+        assert_eq!(
+            ShowConfig::from_toml("").unwrap().web.bind.to_string(),
+            "127.0.0.1:8080"
+        );
     }
 
     #[test]

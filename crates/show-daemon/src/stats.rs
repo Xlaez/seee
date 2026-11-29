@@ -9,7 +9,7 @@ macro_rules! stats {
         pub struct Stats { $($(#[$m])* pub $name: AtomicU64,)* }
 
         /// Plain copy of [`Stats`] at one instant.
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
         pub struct StatsSnapshot { $($(#[$m])* pub $name: u64,)* }
 
         impl Stats {
@@ -27,6 +27,16 @@ stats! {
     osc_decode_errors,
     /// OSC messages whose address matched no node (or had no usable argument).
     osc_unmapped,
+    /// Complete lines read from serial ports.
+    serial_lines,
+    /// Serial lines that were not `<id>:<value>` (or were over-long).
+    serial_malformed,
+    /// Well-formed serial lines whose sensor id matched no node.
+    serial_unmapped,
+    /// Successful serial port opens (initial + reconnects).
+    serial_connects,
+    /// Serial ports lost after being open (cable yanked, device reset).
+    serial_disconnects,
     /// Events handed to the core.
     events_sent,
     /// Events dropped because the core's bounded channel was full.
