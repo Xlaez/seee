@@ -11,6 +11,8 @@
 //! integration tests, so tests exercise the exact production wiring.
 
 pub mod audio;
+#[cfg(feature = "audio")]
+pub mod audio_kira;
 mod core_thread;
 mod io_osc;
 mod io_serial;

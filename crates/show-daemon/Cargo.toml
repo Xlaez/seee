@@ -11,7 +11,13 @@ repository.workspace = true
 name = "showrunner"
 path = "src/main.rs"
 
+[features]
+default = []
+# Real audio output via kira/cpal (needs ALSA headers on Linux: libasound2-dev).
+audio = ["dep:kira"]
+
 [dependencies]
+kira = { workspace = true, optional = true }
 show-core.workspace = true
 anyhow.workspace = true
 axum.workspace = true

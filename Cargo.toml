@@ -17,6 +17,7 @@ axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
+kira = { version = "0.12", default-features = false, features = ["cpal", "wav", "pcm", "ogg", "vorbis", "flac", "mp3"] }
 rosc = "0.11"
 rtrb = "0.4"
 rust-embed = { version = "8", features = ["debug-embed"] }
