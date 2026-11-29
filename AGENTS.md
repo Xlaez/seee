@@ -24,8 +24,9 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 ## The 4-plane architecture
 
 ```
- Browser control plane (axum + rust-embed)          [later milestone]
-   │  validate → compile → Arc<ShowSnapshot> → install at frame boundary
+ Browser control plane (axum + rust-embed, tokio)
+   │  POST /api/show → validate → compile → Installer → CoreCommand::Install
+   │  ▲ WS telemetry ← watch (latest JSON) ← pump ← triple buffer ← core
    ▼
  I/O plane (tokio)            Deterministic core (dedicated OS thread)
    OSC (rosc) ──────────────▶   fixed timestep (tick_hz, default 60 Hz)
@@ -43,7 +44,7 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 
 | Plane | Runs on | Talks to the next plane via | May allocate / block? |
 |---|---|---|---|
-| Browser control | tokio | `CoreCommand::Install(Arc<ShowSnapshot>)` (crossbeam) | yes |
+| Browser control | tokio | `Installer` → `CoreCommand::Install` (crossbeam); reads telemetry `triple_buffer` | yes (never blocks the core) |
 | I/O | tokio | `ControlEvent` over **bounded** `crossbeam-channel` (`try_send`) | yes (never blocks the core) |
 | Deterministic core | own `std::thread` | `triple_buffer` (DMX), `rtrb` (audio) | **no** in steady-state ticks |
 | Lighting pacer | own `std::thread` | UDP sockets | **no** |
@@ -97,7 +98,7 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 - No speculative traits or generic plumbing. `AudioBackend` exists because
   CI has no sound card.
 
-## Behaviour reference (Milestone 0)
+## Behaviour reference
 
 - **Node lifecycle:** `Waiting` (boot, outputs `fallback`) → `Live` (packets
   within `ttl_ms`; output = EMA of input) → `FailingOver` (linear fade from the
@@ -123,8 +124,26 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 - **Outputs:** every Art-Net/sACN output sends every universe that a route
   references, continuously at `lighting_hz`, with full 512-slot packets.
   sACN with no `target` sends multicast to `239.255.hi.lo:5568`.
-- **`--dry-run`** rewrites every endpoint to `127.0.0.1`. sACN multicast
-  becomes unicast `127.0.0.1:5568`.
+- **`--dry-run`** rewrites every endpoint to `127.0.0.1`, including the web
+  bind and any show posted to `/api/show`. sACN multicast becomes unicast
+  `127.0.0.1:5568`.
+- **Web control plane** (`[web]`, default `127.0.0.1:8080`, no auth yet):
+  - `GET /` serves the embedded single-file dashboard
+    (`crates/show-daemon/web/index.html`). It uses no build step and makes no
+    external requests.
+  - `GET /ws` streams telemetry JSON at `telemetry_hz`: per node `status`
+    (`online` / `failover` / `waiting`), `health`, `value`, `raw` and
+    `since_last_ms`; per universe all 512 channels; plus `stats`. The core
+    publishes into a triple buffer every `tick_hz / telemetry_hz` ticks
+    (allocation-free). One pump task turns it into JSON and stores it in a
+    `watch`. A slow client only ever gets the newest frame, so it can never
+    backpressure the core or other clients.
+  - `GET /api/telemetry` returns the latest frame. `GET /api/show` returns the
+    live show-file text.
+  - `POST /api/show` takes raw TOML. It returns `200 {ok, generation, show}`
+    or `400 {ok:false, kind, errors[]}`, where `kind` is `parse`,
+    `validation` or `requires_restart`. Changes to inputs, outputs, `[web]` or
+    engine rates are refused. On any error, nothing changes.
 
 ## Commands
 
@@ -134,11 +153,12 @@ cargo test --workspace                     # all unit + loopback integration tes
 cargo test -p show-core                    # pure logic only (fast)
 cargo test -p show-daemon --test loopback  # UDP loopback harness
 cargo test -p show-daemon --test serial_socat  # virtual serial (needs `socat`; skips otherwise)
+cargo test -p show-daemon --test web       # HTTP / WebSocket control plane
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
 cargo run -p show-daemon -- check show.toml          # validate a show file
-cargo run -p show-daemon -- run show.toml --dry-run  # run on loopback
+cargo run -p show-daemon -- run show.toml --dry-run  # run on loopback, dashboard at http://127.0.0.1:8080
 RUST_LOG=debug cargo run -p show-daemon -- run show.toml
 ```
 
@@ -173,6 +193,6 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 
 MIDI (`midir`) and MQTT (`rumqttc`) ingestion;
 ArtPoll discovery; sACN sync, change-detection and keep-alive modes; noise
-(out-of-bounds) failover; the kira audio backend; the axum + rust-embed web
-UI with WebSocket telemetry; OS real-time thread priority; Phase 2 wgpu
+(out-of-bounds) failover; the kira audio backend; web UI authentication; OS real-time thread priority
+on Linux and Windows (macOS threads already opt out of timer coalescing); Phase 2 wgpu
 compositor and pixel sampling.
