@@ -31,7 +31,7 @@ pub(crate) struct CoreThread {
     pub telemetry: triple_buffer::Input<Telemetry>,
     /// Publish telemetry every N ticks (tick_hz / telemetry_hz).
     pub telemetry_every: u64,
-    /// Reserved for audio cues (no cue emits audio in Milestone 0).
+    /// Lock-free ring to the audio pump (push-only; full ⇒ drop + count).
     pub audio: rtrb::Producer<AudioCommand>,
     pub stats: Arc<Stats>,
     pub running: Arc<AtomicBool>,
@@ -46,7 +46,6 @@ impl CoreThread {
     }
 
     fn run(mut self) {
-        let _ = &self.audio;
         let period = self.engine.snapshot().tick_period();
         let how = crate::rt_priority::promote_current_thread(period);
         tracing::debug!("core thread scheduling: {how:?}");
@@ -72,6 +71,12 @@ impl CoreThread {
             let now = Instant::now();
             self.engine
                 .tick(now - self.epoch, self.frames.input_buffer_mut());
+            let (audio, stats) = (&mut self.audio, &self.stats);
+            self.engine.tick_audio(&mut |cmd| {
+                if audio.push(cmd).is_err() {
+                    stats::add(&stats.audio_dropped, 1);
+                }
+            });
             let ticks = self.engine.counters().ticks;
             if ticks.is_multiple_of(self.telemetry_every) {
                 let t = self.telemetry.input_buffer_mut();

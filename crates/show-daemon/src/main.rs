@@ -122,6 +122,7 @@ fn main() -> anyhow::Result<()> {
             let options = DaemonOptions {
                 source: Some(source),
                 loopback: dry_run,
+                show_dir: show.parent().map(|p| p.to_path_buf()),
                 ..Default::default()
             };
             let daemon = Daemon::start_with(snap, options, Box::new(NullAudio))?;

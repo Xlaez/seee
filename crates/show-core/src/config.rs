@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{AudioCueConfig, AudioCueSpec, compile_cues};
 use crate::dmx::{SLOTS, Universe};
 use crate::event::NodeIdx;
 use crate::protocol::sacn;
@@ -40,6 +41,8 @@ pub struct ShowConfig {
     pub nodes: Vec<NodeConfig>,
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteConfig>,
+    #[serde(default, rename = "audio_cue")]
+    pub audio_cues: Vec<AudioCueConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -287,6 +290,7 @@ pub struct ShowSnapshot {
     /// Serial sensor id → node, for the I/O plane.
     pub serial_addresses: HashMap<String, NodeIdx>,
     pub web: WebConfig,
+    pub audio_cues: Vec<AudioCueSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -558,6 +562,8 @@ impl ShowConfig {
             }
         }
 
+        let audio_cues = compile_cues(&self.audio_cues, &ids, &mut errs);
+
         if !(1..=30).contains(&self.web.telemetry_hz) {
             errs.push(format!(
                 "web.telemetry_hz = {} must be within 1..=30",
@@ -590,6 +596,7 @@ impl ShowConfig {
             serial: self.input.serial.clone(),
             serial_addresses,
             web: self.web,
+            audio_cues,
         })
     }
 }
@@ -724,6 +731,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("without `:`"), "{err}");
+    }
+
+    #[test]
+    fn audio_cue_validation() {
+        let bad = r#"
+            [[node]]
+            id = "n"
+            protocol = "osc"
+            address = "/n"
+            ttl_ms = 100
+            [[audio_cue]]
+            id = "a"
+            file = "a.aiff"
+            node = "ghost"
+            threshold = 1.5
+            gain = [0.0, 3.0]
+            [[audio_cue]]
+            id = "a"
+            file = "b.wav"
+            trigger = "rising"
+        "#;
+        let err = ShowConfig::parse_and_compile(bad).unwrap_err().to_string();
+        for needle in [
+            ".wav, .ogg",
+            "unknown node `ghost`",
+            "threshold",
+            "gain and failover_gain",
+            "duplicate cue id",
+            "needs a `node`",
+        ] {
+            assert!(err.contains(needle), "missing `{needle}` in {err}");
+        }
+        let ok = "[[audio_cue]]\nid = \"bed\"\nfile = \"bed.FLAC\"\nloop = true\n";
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!(s.audio_cues[0].key, crate::CueKey::from_id("bed"));
+        assert!(s.audio_cues[0].looped);
     }
 
     #[test]

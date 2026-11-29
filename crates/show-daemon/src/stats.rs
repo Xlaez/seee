@@ -59,6 +59,10 @@ stats! {
     send_errors,
     /// Audio commands consumed by the audio backend.
     audio_commands,
+    /// Audio commands dropped because the core → audio ring was full.
+    audio_dropped,
+    /// Sound files that failed to load/decode.
+    audio_load_errors,
 }
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {

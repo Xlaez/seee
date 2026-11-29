@@ -75,6 +75,18 @@ const SHOW: &str = r#"
     node = "a"
     universe = 1
     channels = [1, 512]
+    [[audio_cue]]
+    id = "bed"
+    file = "bed.ogg"
+    node = "a"
+    loop = true
+    gain = [0.1, 1.0]
+    failover_gain = 0.0
+    [[audio_cue]]
+    id = "hit"
+    file = "hit.wav"
+    node = "a"
+    trigger = "rising"
     [[route]]
     node = "b"
     universe = 300
@@ -98,6 +110,7 @@ fn engine_tick_and_encoders_do_not_allocate() {
 
     let n = count_allocs(|| {
         let mut sent = 0usize;
+        let mut audio_cmds = 0usize;
         // 600 ticks = 10 s of show time: live → failover → fallback → recovery.
         for i in 0..600u32 {
             let now = tick * i;
@@ -106,6 +119,7 @@ fn engine_tick_and_encoders_do_not_allocate() {
             }
             engine.ingest_sensor(1, NodeIdx(1), 0.5, now);
             engine.tick(now, &mut frame);
+            engine.tick_audio(&mut |_cmd| audio_cmds += 1);
             if i % 3 == 0 {
                 engine.write_telemetry(now, &mut telemetry);
                 telemetry.frame.copy_from(&frame);
@@ -121,6 +135,7 @@ fn engine_tick_and_encoders_do_not_allocate() {
             }
         }
         assert!(sent > 0);
+        assert!(audio_cmds > 10, "test must exercise audio cues");
     });
     assert_eq!(n, 0, "real-time path performed {n} heap (de)allocations");
     assert!(

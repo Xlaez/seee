@@ -108,7 +108,15 @@ struct TelemetryMsg<'a> {
     uptime_ms: u64,
     nodes: Vec<NodeMsg<'a>>,
     universes: Vec<UniverseMsg<'a>>,
+    cues: Vec<CueMsg<'a>>,
     stats: StatsSnapshot,
+}
+
+#[derive(Serialize)]
+struct CueMsg<'a> {
+    id: &'a str,
+    playing: bool,
+    gain: f32,
 }
 
 #[derive(Serialize)]
@@ -143,7 +151,10 @@ fn status(h: NodeHealth) -> (&'static str, &'static str) {
 /// than the one currently installed (only possible for a frame mid-swap).
 fn render(t: &Telemetry, state: &WebState) -> Option<String> {
     let installed = state.installer.current();
-    if installed.generation != t.generation || installed.snapshot.nodes.len() != t.nodes.len() {
+    if installed.generation != t.generation
+        || installed.snapshot.nodes.len() != t.nodes.len()
+        || installed.snapshot.audio_cues.len() != t.cues.len()
+    {
         return None;
     }
     let snap = &installed.snapshot;
@@ -167,6 +178,16 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
                     raw: n.raw,
                     since_last_ms: n.since_last.map(|d| d.as_millis() as u64),
                 }
+            })
+            .collect(),
+        cues: snap
+            .audio_cues
+            .iter()
+            .zip(&t.cues)
+            .map(|(spec, c)| CueMsg {
+                id: &spec.id,
+                playing: c.playing,
+                gain: c.gain,
             })
             .collect(),
         universes: t
@@ -256,7 +277,7 @@ struct ApplyOk<'a> {
 #[derive(Serialize)]
 struct ApplyErr {
     ok: bool,
-    /// `parse` | `validation` | `requires_restart` | `unavailable`
+    /// `parse` | `validation` | `audio` | `requires_restart` | `unavailable`
     kind: &'static str,
     errors: Vec<String>,
 }
@@ -294,7 +315,10 @@ async fn post_show(State(state): State<WebState>, body: String) -> Response {
             "requires_restart",
             vec![e.to_string()],
         ),
-        Ok(Err(ApplyError::Install(e @ InstallError::CoreStopped))) => (
+        Ok(Err(ApplyError::Install(InstallError::AudioFiles(errs)))) => {
+            (StatusCode::BAD_REQUEST, "audio", errs)
+        }
+        Ok(Err(ApplyError::Install(e @ (InstallError::CoreStopped | InstallError::Audio(_))))) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             vec![e.to_string()],

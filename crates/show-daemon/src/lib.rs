@@ -21,6 +21,7 @@ mod web;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -31,7 +32,7 @@ use crossbeam_channel::{Sender, TrySendError};
 use show_core::{ConfigError, ControlEvent, DmxFrame, Engine, ShowConfig, ShowSnapshot, Telemetry};
 use tokio::sync::watch;
 
-use crate::audio::{AudioBackend, NullAudio};
+use crate::audio::{AudioBackend, AudioControl, NullAudio};
 use crate::core_thread::{CoreCommand, CoreThread};
 use crate::lighting::LightingThread;
 use crate::stats::Stats;
@@ -52,6 +53,9 @@ pub struct DaemonOptions {
     pub source: Option<String>,
     /// `--dry-run`: shows posted to the web API are forced onto loopback too.
     pub loopback: bool,
+    /// Directory audio cue `file`s are resolved against (the show file's
+    /// directory). Defaults to the current directory.
+    pub show_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +67,10 @@ pub enum InstallError {
     RequiresRestart,
     #[error("the core thread has stopped")]
     CoreStopped,
+    #[error("audio files missing:\n{}", .0.join("\n"))]
+    AudioFiles(Vec<String>),
+    #[error("audio engine unavailable: {0}")]
+    Audio(String),
 }
 
 /// Why applying show-file text failed.
@@ -98,6 +106,8 @@ pub(crate) struct Installer {
     commands: Sender<CoreCommand>,
     view: watch::Sender<Installed>,
     loopback: bool,
+    audio: AudioControl,
+    show_dir: PathBuf,
 }
 
 impl Installer {
@@ -122,6 +132,15 @@ impl Installer {
         if !s.current.io_compatible_with(&snapshot) {
             return Err(InstallError::RequiresRestart);
         }
+        // Load sounds before the core can trigger them; reject missing files.
+        let cues = audio::resolve_cues(&snapshot, &self.show_dir);
+        let missing = audio::missing_files(&cues);
+        if !missing.is_empty() {
+            return Err(InstallError::AudioFiles(missing));
+        }
+        self.audio
+            .install(cues, AUDIO_LOAD_TIMEOUT)
+            .map_err(InstallError::Audio)?;
         let snapshot = Arc::new(snapshot);
         let generation = s.generation + 1;
         self.commands
@@ -152,6 +171,9 @@ impl Installer {
         Ok(self.install(snapshot, Some(text.to_owned()))?)
     }
 }
+
+/// How long an install waits for the audio thread to load a sound bank.
+const AUDIO_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Daemon;
 
@@ -194,6 +216,14 @@ impl Daemon {
             snapshot: snapshot.clone(),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let show_dir = options
+            .show_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let boot_cues = audio::resolve_cues(&snapshot, &show_dir);
+        let missing = audio::missing_files(&boot_cues);
+        anyhow::ensure!(missing.is_empty(), "{}", missing.join("\n"));
+        let (audio_control, audio_installs) = audio::control();
         let installer = Arc::new(Installer {
             state: Mutex::new(InstallState {
                 current: snapshot.clone(),
@@ -203,6 +233,8 @@ impl Daemon {
             commands: cmd_tx,
             view: view_tx,
             loopback: options.loopback,
+            audio: audio_control.clone(),
+            show_dir: show_dir.clone(),
         });
 
         // ---- I/O + management planes (tokio)
@@ -270,7 +302,16 @@ impl Daemon {
             LightingThread::new(&snapshot, frames_out, stats.clone(), running.clone(), epoch)
                 .context("opening lighting output sockets")?
                 .spawn()?;
-        let audio = audio::spawn(audio_backend, audio_rx, running.clone(), stats.clone())?;
+        let audio = audio::spawn(
+            audio_backend,
+            audio_rx,
+            audio_installs,
+            running.clone(),
+            stats.clone(),
+        )?;
+        audio_control
+            .install(boot_cues, AUDIO_LOAD_TIMEOUT)
+            .map_err(|e| anyhow::anyhow!("loading audio cues: {e}"))?;
         let telemetry_every = (snapshot.tick_hz / snapshot.web.telemetry_hz).max(1);
         let core = CoreThread {
             engine,
