@@ -106,6 +106,11 @@ fn stream(port: &mut std::fs::File, dur: Duration, mut lines: impl FnMut(u32) ->
 }
 
 fn start(serial_path: &Path, artnet: std::net::SocketAddr, ttl: u64, fade: u64) -> DaemonHandle {
+    // Surface daemon logs (e.g. serial open errors) in failing test output.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("show_daemon=debug")
+        .try_init();
     let text = format!(
         r#"
         [[input.serial]]
@@ -132,6 +137,28 @@ fn start(serial_path: &Path, artnet: std::net::SocketAddr, ttl: u64, fade: u64) 
     Daemon::start(ShowConfig::parse_and_compile(&text).unwrap()).unwrap()
 }
 
+/// Wait for the daemon's first serial connect (and a few boot frames). On
+/// timeout, try opening the PTY directly so the failure says *why*.
+fn wait_connected(daemon: &DaemonHandle, path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s = daemon.stats();
+        if s.serial_connects == 1 && s.lighting_frames >= 3 {
+            return;
+        }
+        if Instant::now() > deadline {
+            let direct = tokio_serial::new(path.to_string_lossy(), 115_200)
+                .open()
+                .map(|_| "ok");
+            panic!(
+                "daemon never opened {}: {s:?}; direct open: {direct:?}",
+                path.display()
+            );
+        }
+        std::thread::sleep(ms(20));
+    }
+}
+
 fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !f() {
@@ -151,14 +178,7 @@ fn serial_frames_drive_dmx_and_stopping_triggers_failover() {
     let cable = Cable::plug(&dir);
     let art = Capture::bind();
     let daemon = start(&cable.a, art.addr, TTL, FADE);
-    wait_until(
-        "serial connect + boot frames",
-        Duration::from_secs(3),
-        || {
-            let s = daemon.stats();
-            s.serial_connects == 1 && s.lighting_frames >= 3
-        },
-    );
+    wait_connected(&daemon, &cable.a);
 
     // ESP32-style stream with junk mixed in; split writes exercise reframing.
     let mut port = cable.writer();
@@ -269,14 +289,7 @@ fn yanking_the_cable_fails_over_then_reconnects() {
     let cable = Cable::plug(&dir);
     let art = Capture::bind();
     let daemon = start(&cable.a, art.addr, TTL, FADE);
-    wait_until(
-        "serial connect + boot frames",
-        Duration::from_secs(3),
-        || {
-            let s = daemon.stats();
-            s.serial_connects == 1 && s.lighting_frames >= 3
-        },
-    );
+    wait_connected(&daemon, &cable.a);
 
     let mut port = cable.writer();
     stream(&mut port, ms(500), |_| b"sonar:1.0\n".to_vec());

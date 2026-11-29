@@ -30,6 +30,7 @@ tracing-subscriber.workspace = true
 triple_buffer.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 
