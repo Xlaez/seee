@@ -29,8 +29,8 @@ telemetry_hz = 20               # WebSocket update rate, 1..=30
 # ESP32/Arduino over USB serial: newline-delimited `<sensor_id>:<value>` frames,
 # e.g. `Serial.printf("sonar:%.3f\n", reading);`. Unplugging the cable fails the
 # affected nodes over; the port is reopened automatically when it comes back.
-# [[input.serial]]
-# path      = "/dev/ttyUSB0"     # macOS: /dev/cu.usbserial-XXXX, Windows: COM3
+[[input.serial]]
+path     = "/dev/ttys000"     # macOS: /dev/cu.usbserial-XXXX, Windows: COM3
 # baud_rate = 115200
 
 [[output.artnet]]
@@ -69,6 +69,14 @@ ttl_ms    = 1000
 smoothing = 0.1
 fallback  = 0.3                      # keep a soft glow if the sensor dies
 fade_ms   = 3000
+
+[[node]]
+id        = "sensor1"
+protocol  = "serial"             # frames `sensor1:<value>`; address defaults to `id`
+ttl_ms    = 300
+smoothing = 0.3
+fallback  = 0.0
+fade_ms   = 1000
 
 # [[node]]
 # id        = "sonar"
@@ -130,3 +138,9 @@ node     = "lidar_door"
 universe = 2
 channels = [1, 1]      # dimmer
 range    = [255, 0]    # inverted: closer = darker
+
+[[route]]
+node     = "sensor1"
+universe = 1
+channels = [4, 6]      # serial test sensor
+range    = [0, 255]
