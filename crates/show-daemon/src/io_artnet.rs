@@ -36,9 +36,138 @@ pub struct DiscoveredNode {
     /// Internal 1-indexed universes the node outputs.
     pub universes: Vec<u16>,
     pub last_seen: Instant,
+    /// `false` once the node has been silent for `node_timeout_ms`. Offline
+    /// nodes stay listed (so operators can see what dropped) but receive no
+    /// unicast until they reply again.
+    pub online: bool,
 }
 
 pub(crate) type NodeList = Arc<Vec<DiscoveredNode>>;
+
+/// Offline nodes are forgotten after this many node timeouts of silence.
+const FORGET_AFTER_TIMEOUTS: u32 = 10;
+
+/// The discovered-node table. Pure bookkeeping (time is passed in), so it is
+/// unit-testable without sockets.
+pub(crate) struct Registry {
+    nodes: HashMap<(SocketAddr, u8), DiscoveredNode>,
+    timeout: Duration,
+}
+
+impl Registry {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            timeout,
+        }
+    }
+
+    /// Record a reply. Returns `true` if unicast routing changed.
+    pub fn observe(&mut self, node: DiscoveredNode) -> bool {
+        match self.nodes.get_mut(&(node.addr, node.bind_index)) {
+            Some(old) if old.online && old.universes == node.universes => {
+                old.last_seen = node.last_seen;
+                old.short_name = node.short_name;
+                old.long_name = node.long_name;
+                false
+            }
+            Some(old) => {
+                if !old.online {
+                    tracing::info!(
+                        "Art-Net node {} `{}` is back online",
+                        node.addr,
+                        node.short_name
+                    );
+                }
+                *old = DiscoveredNode {
+                    online: true,
+                    ..node
+                };
+                true
+            }
+            None => {
+                tracing::info!(
+                    "Art-Net node {} `{}` → universes {:?}",
+                    node.addr,
+                    node.short_name,
+                    node.universes
+                );
+                self.nodes.insert(
+                    (node.addr, node.bind_index),
+                    DiscoveredNode {
+                        online: true,
+                        ..node
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    /// Mark silent nodes offline and forget long-gone ones. Returns `true`
+    /// if unicast routing changed.
+    pub fn sweep(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for n in self.nodes.values_mut() {
+            if n.online && now.saturating_duration_since(n.last_seen) > self.timeout {
+                tracing::warn!("Art-Net node {} `{}` went offline", n.addr, n.short_name);
+                n.online = false;
+                changed = true;
+            }
+        }
+        let forget = self.timeout * FORGET_AFTER_TIMEOUTS;
+        self.nodes
+            .retain(|_, n| n.online || now.saturating_duration_since(n.last_seen) <= forget);
+        changed
+    }
+
+    /// Fill `out` with sorted, de-duplicated `(universe, addr)` for online nodes.
+    pub fn routes(&self, out: &mut Vec<(Universe, SocketAddr)>) {
+        out.clear();
+        for n in self.nodes.values().filter(|n| n.online) {
+            out.extend(
+                n.universes
+                    .iter()
+                    .filter_map(|&u| Universe::new(u))
+                    .map(|u| (u, n.addr)),
+            );
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// All known nodes (online and offline), sorted by address.
+    pub fn list(&self) -> Vec<DiscoveredNode> {
+        let mut list: Vec<DiscoveredNode> = self.nodes.values().cloned().collect();
+        list.sort_by_key(|n| (n.addr, n.bind_index));
+        list
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.nodes.values().filter(|n| n.online).count()
+    }
+}
+
+/// Bind the discovery socket so it can share a port (typically 6454) with
+/// other Art-Net software on this machine: SO_REUSEADDR everywhere, plus
+/// SO_REUSEPORT on Unix. Broadcast enabled, non-blocking.
+///
+/// Caveat: when two processes share a port, broadcast replies reach both,
+/// but the OS hands each *unicast* reply to only one of them (Linux balances
+/// across sockets; macOS favours the latest binder). Nodes that unicast their
+/// ArtPollReply may therefore be missed while a visualizer shares the port.
+/// Use a different `listen` port, or `enabled = false`, if that bites.
+pub(crate) fn bind_shared(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    sock.set_reuse_port(true)?;
+    sock.set_broadcast(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    Ok(sock.into())
+}
 
 pub(crate) struct Discovery {
     pub cfg: ArtNetDiscoveryConfig,
@@ -54,27 +183,19 @@ impl Discovery {
         // On a loopback-bound discovery (e.g. --dry-run) never route frames
         // off-box, even if a reply advertises a LAN address.
         let loopback_only = self.cfg.listen.ip().is_loopback();
-        let timeout = Duration::from_millis(self.cfg.node_timeout_ms);
-        let mut table: HashMap<(SocketAddr, u8), DiscoveredNode> = HashMap::new();
+        let mut registry = Registry::new(Duration::from_millis(self.cfg.node_timeout_ms));
         let mut poll = tokio::time::interval(Duration::from_millis(self.cfg.interval_ms));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut buf = vec![0u8; 2048];
         let packet = encode_art_poll();
         loop {
-            let mut changed = false;
-            tokio::select! {
+            let changed = tokio::select! {
                 _ = poll.tick() => {
                     match self.socket.send_to(&packet, self.cfg.poll_target).await {
                         Ok(_) => stats::add(&self.stats.artnet_polls_sent, 1),
                         Err(e) => tracing::debug!("ArtPoll send failed: {e}"),
                     }
-                    let before = table.len();
-                    let now = Instant::now();
-                    table.retain(|_, n| now.duration_since(n.last_seen) <= timeout);
-                    if table.len() != before {
-                        tracing::info!("Art-Net: {} node(s) timed out", before - table.len());
-                        changed = true;
-                    }
+                    registry.sweep(Instant::now())
                 }
                 r = self.socket.recv_from(&mut buf) => {
                     let Ok((n, src)) = r else { continue };
@@ -88,55 +209,104 @@ impl Discovery {
                         continue;
                     }
                     let port = if reply.port == 0 { PORT } else { reply.port };
-                    let addr = SocketAddr::new(ip, port);
-                    let node = DiscoveredNode {
-                        addr,
+                    registry.observe(DiscoveredNode {
+                        addr: SocketAddr::new(ip, port),
                         bind_index: reply.bind_index,
                         short_name: reply.short_name.to_owned(),
                         long_name: reply.long_name.to_owned(),
                         universes: reply.output_universes().map(Universe::get).collect(),
                         last_seen: Instant::now(),
-                    };
-                    match table.get_mut(&(addr, node.bind_index)) {
-                        Some(old) if old.universes == node.universes && old.short_name == node.short_name => {
-                            old.last_seen = node.last_seen;
-                        }
-                        _ => {
-                            tracing::info!(
-                                "Art-Net node {} `{}` → universes {:?}",
-                                addr, node.short_name, node.universes
-                            );
-                            table.insert((addr, node.bind_index), node);
-                            changed = true;
-                        }
-                    }
+                        online: true,
+                    })
                 }
                 _ = self.shutdown.changed() => return,
-            }
+            };
             if changed {
-                self.publish_routes(&table);
+                registry.routes(&mut self.routes.input_buffer_mut().targets);
+                self.routes.publish();
             }
             // Node list for the web plane (cheap; keeps last_seen fresh).
-            let mut list: Vec<DiscoveredNode> = table.values().cloned().collect();
-            list.sort_by_key(|n| (n.addr, n.bind_index));
-            stats::set(&self.stats.artnet_nodes, list.len() as u64);
-            self.nodes.send_replace(Arc::new(list));
+            stats::set(&self.stats.artnet_nodes, registry.online_count() as u64);
+            self.nodes.send_replace(Arc::new(registry.list()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: Duration = Duration::from_millis(1000);
+
+    fn node(port: u16, universes: &[u16], at: Instant) -> DiscoveredNode {
+        DiscoveredNode {
+            addr: SocketAddr::from(([10, 0, 0, 9], port)),
+            bind_index: 0,
+            short_name: "n".into(),
+            long_name: String::new(),
+            universes: universes.to_vec(),
+            last_seen: at,
+            online: true,
         }
     }
 
-    fn publish_routes(&mut self, table: &HashMap<(SocketAddr, u8), DiscoveredNode>) {
-        let routes = self.routes.input_buffer_mut();
-        routes.targets.clear();
-        for n in table.values() {
-            routes.targets.extend(
-                n.universes
-                    .iter()
-                    .filter_map(|&u| Universe::new(u))
-                    .map(|u| (u, n.addr)),
-            );
-        }
-        routes.targets.sort_unstable();
-        routes.targets.dedup();
-        self.routes.publish();
+    fn routes(r: &Registry) -> Vec<(u16, u16)> {
+        let mut out = Vec::new();
+        r.routes(&mut out);
+        out.iter().map(|(u, a)| (u.get(), a.port())).collect()
+    }
+
+    #[test]
+    fn should_route_online_nodes_and_keep_offline_ones_listed() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(T);
+        assert!(r.observe(node(1, &[2, 1], t0)), "new node changes routing");
+        assert!(r.observe(node(2, &[1], t0)));
+        assert_eq!(routes(&r), vec![(1, 1), (1, 2), (2, 1)]);
+        assert!(
+            !r.observe(node(1, &[2, 1], t0 + T / 2)),
+            "refresh only bumps last_seen"
+        );
+
+        // Node 2 goes silent past the timeout: listed offline, unrouted.
+        assert!(r.sweep(t0 + T + Duration::from_millis(1)));
+        assert_eq!(routes(&r), vec![(1, 1), (2, 1)]);
+        let list = r.list();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].online && !list[1].online);
+        assert_eq!(r.online_count(), 1);
+        assert!(
+            !r.sweep(t0 + T + Duration::from_millis(2)),
+            "nothing new to change"
+        );
+
+        // It replies again: back online and routed.
+        assert!(r.observe(node(2, &[1], t0 + T * 3)));
+        assert_eq!(routes(&r), vec![(1, 1), (1, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn should_share_the_discovery_port_with_another_process_socket() {
+        // Two sockets on one port, as with DMXhub/Capture beside showrunner.
+        let a = bind_shared(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let port = a.local_addr().unwrap().port();
+        let b = bind_shared(SocketAddr::from(([127, 0, 0, 1], port)));
+        assert!(b.is_ok(), "second bind on {port} failed: {:?}", b.err());
+    }
+
+    #[test]
+    fn should_reroute_when_a_node_changes_universes_and_forget_long_gone_nodes() {
+        let t0 = Instant::now();
+        let mut r = Registry::new(T);
+        r.observe(node(1, &[1], t0));
+        assert!(r.observe(node(1, &[5], t0)), "universe change reroutes");
+        assert_eq!(routes(&r), vec![(5, 1)]);
+        r.sweep(t0 + T * 2);
+        assert_eq!(r.list().len(), 1, "offline but still listed");
+        r.sweep(t0 + T * (FORGET_AFTER_TIMEOUTS + 2));
+        assert!(
+            r.list().is_empty(),
+            "forgotten after {FORGET_AFTER_TIMEOUTS} timeouts"
+        );
     }
 }

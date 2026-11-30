@@ -141,6 +141,19 @@ channels = [1, 1]
     assert_eq!(nodes[0]["port"], node.addr.port());
     assert_eq!(nodes[0]["universes"], serde_json::json!([2]));
     assert!(nodes[0]["last_seen_ms"].as_u64().unwrap() < 2 * INTERVAL + 100);
+    assert_eq!(nodes[0]["online"], true);
+
+    // GET /api/nodes serves the same registry directly.
+    let (status, body) = http_get(web, "/api/nodes");
+    assert_eq!(status, 200);
+    let api: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(api.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(api[0]["short_name"], "MockNode");
+    assert_eq!(api[0]["online"], true);
+    // /api/state is the full live frame (including artnet_nodes).
+    let (status, body) = http_get(web, "/api/state");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"artnet_nodes\""), "{body}");
 
     // Unicast ArtDmx reached the node: only its universe (wire 1), live data.
     let got = node.dmx.lock().unwrap().clone();
@@ -177,9 +190,11 @@ channels = [1, 1]
         "{} frames still unicast after the node timed out",
         late.len()
     );
-    let (_, body) = http_get(web, "/api/telemetry");
-    let t: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(t["artnet_nodes"].as_array().unwrap().len(), 0, "{body}");
+    // Still listed, but marked offline (and, above, no longer unicast to).
+    let (_, body) = http_get(web, "/api/nodes");
+    let api: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(api.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(api[0]["online"], false, "{body}");
 
     let stats = daemon.stats();
     daemon.shutdown();

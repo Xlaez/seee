@@ -1782,6 +1782,7 @@ dependencies = [
  "serde",
  "serde_json",
  "show-core",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-serial",

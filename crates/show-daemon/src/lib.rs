@@ -324,10 +324,8 @@ impl Daemon {
         let (artnet_nodes_tx, artnet_nodes_rx) = watch::channel(Arc::new(Vec::new()));
         let discovered_routes = match snapshot.artnet_discovery {
             Some(cfg) => {
-                let sock = std::net::UdpSocket::bind(cfg.listen)
+                let sock = io_artnet::bind_shared(cfg.listen)
                     .with_context(|| format!("binding Art-Net discovery on {}", cfg.listen))?;
-                sock.set_broadcast(true)?;
-                sock.set_nonblocking(true)?;
                 let local = sock.local_addr()?;
                 let (routes_in, routes_out) =
                     triple_buffer::triple_buffer(&io_artnet::Routes::default());
