@@ -152,16 +152,27 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
   universe that a route references, continuously at `lighting_hz`, with full
   512-slot packets. sACN with no `target` sends multicast to
   `239.255.hi.lo:5568`.
-- **Art-Net discovery** (`[output.artnet_discovery]`): sends ArtPoll every
-  `interval_ms` from `listen` (default `0.0.0.0:6454`) to `poll_target`
-  (default `255.255.255.255:6454`). Each discovered node gets unicast ArtDmx
-  for exactly the universes it announces (output ports → Port-Address + 1).
-  Nodes are dropped after `node_timeout_ms` of silence. A loopback `listen`
-  (e.g. under `--dry-run`) ignores off-box nodes. The reply's `Port` field is
-  honoured when non-zero, which lets mock nodes live on ephemeral ports.
+- **Art-Net discovery** (`[output.artnet_discovery]`, `enabled = false` turns
+  it off): sends ArtPoll every `interval_ms` (default 3000) from `listen`
+  (default `0.0.0.0:6454`) to `poll_target` (default `255.255.255.255:6454`).
+  `listen` is bound with SO_REUSEADDR (plus SO_REUSEPORT on Unix), so it can
+  share 6454 with DMXhub or Capture on the same machine. Caveat: with a shared
+  port the OS hands each *unicast* reply to only one socket. Each online node
+  gets unicast ArtDmx for exactly the universes it announces (output ports →
+  Port-Address + 1). After `node_timeout_ms` (default 10000) of silence a node
+  is marked `online: false` and stops receiving unicast. It comes back on its
+  next reply and is forgotten after ten timeouts (`io_artnet::Registry`). A
+  loopback `listen` (e.g. under `--dry-run`) ignores off-box nodes. The
+  reply's `Port` field is honoured when non-zero, which lets mock nodes live
+  on ephemeral ports.
 - **`--dry-run`** rewrites every endpoint to `127.0.0.1`, including the web
   bind and any show posted to `/api/show`. sACN multicast becomes unicast
-  `127.0.0.1:5568`.
+  `127.0.0.1:5568`. It never opens the OS audio device: with
+  `--features audio` the `DecodeOnly` backend validates every sound file.
+- **CLI:** `check` validates the show and its audio cue files (missing files
+  fail, and with `--features audio` so do undecodable ones). `list-midi`
+  prints the OS MIDI input ports; it needs `--features midi`, and on Linux
+  the ALSA sequencer (`/dev/snd/seq`).
 - **Web control plane** (`[web]`, default `127.0.0.1:8080`, no auth yet),
   whose telemetry also lists audio cues and discovered Art-Net nodes:
   - `GET /` serves the embedded single-file dashboard
@@ -174,8 +185,10 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
     (allocation-free). One pump task turns it into JSON and stores it in a
     `watch`. A slow client only ever gets the newest frame, so it can never
     backpressure the core or other clients.
-  - `GET /api/telemetry` returns the latest frame. `GET /api/show` returns the
-    live show-file text.
+  - `GET /api/telemetry` (alias `GET /api/state`) returns the latest frame:
+    sensors, audio cues (`playing`, `gain`), universes, Art-Net nodes, stats.
+    `GET /api/nodes` returns the discovered Art-Net nodes (with `online`).
+    `GET /api/show` returns the live show-file text.
   - `POST /api/show` takes raw TOML. It returns `200 {ok, generation, show}`
     or `400 {ok:false, kind, errors[]}`, where `kind` is `parse`,
     `validation` or `requires_restart`. Changes to inputs, outputs, `[web]` or
@@ -195,7 +208,8 @@ cargo clippy --workspace --all-targets --features audio,midi -- -D warnings
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-cargo run -p show-daemon -- check show.toml          # validate a show file
+cargo run -p show-daemon -- check show.toml          # validate a show file (+ audio files)
+cargo run -p show-daemon --features midi -- list-midi  # MIDI input port names for [[input.midi]]
 cargo run -p show-daemon -- run show.toml --dry-run  # run on loopback, dashboard at http://127.0.0.1:8080
 RUST_LOG=debug cargo run -p show-daemon -- run show.toml
 ```
