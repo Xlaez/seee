@@ -161,7 +161,7 @@ function render(t) {
     const span = el("span"); span.append(k + " "); span.append(el("b", null, v)); $("stats").append(span);
   }
   if (t.last_send_error) {
-    const span = el("span", "err", "send: " + t.last_send_error + " (errno " + s.last_send_errno + ")");
+    const span = el("span", "err", "send: " + t.last_send_error + " (errno " + s.send_errno_active + ")");
     $("stats").append(span);
   }
   renderNodes(t.nodes);

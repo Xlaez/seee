@@ -1,10 +1,17 @@
 //! Surfaces lighting send failures in the logs without touching the RT path.
 //!
 //! The lighting thread only counts failures (`Stats::send_errors`) and leaves
-//! the raw errno of the latest one in `Stats::last_send_errno`. This tokio
-//! task samples both once a second and logs a warning the first time an errno
-//! appears (or changes), then an info line once failures stop. A steady
-//! failure therefore logs once, not 44 times a second.
+//! the raw errno of the latest one in `Stats::last_send_errno`, via
+//! `Stats::record_send_failures`. This tokio task samples both once a second
+//! (`Stats::sample_send_failures`, the paired reader) and logs a warning the
+//! first time an errno appears (or changes), then an info line once failures
+//! stop. A steady failure therefore logs once, not 44 times a second.
+//!
+//! Every atomic here has exactly one writer. The lighting thread owns
+//! `send_errors` and `last_send_errno` (never cleared). This task owns
+//! `send_errno_active`, the "failing right now" value that telemetry shows.
+//! With no cross-thread clearing there is no window in which a short failure
+//! can be sampled without its errno and then erased unlogged.
 
 use std::io;
 use std::sync::Arc;
@@ -95,6 +102,20 @@ pub(crate) fn hint(errno: i32) -> Option<&'static str> {
     }
 }
 
+/// One sample: read the lighting counters in the paired order, classify, and
+/// publish the watcher-owned `send_errno_active`.
+pub(crate) fn step(watch: &mut SendErrorWatch, stats: &Stats) -> Report {
+    let (send_errors, errno) = stats.sample_send_failures();
+    let report = watch.observe(errno, send_errors);
+    let active = match report {
+        Report::Failing(code) => code,
+        Report::StillFailing => errno,
+        Report::Recovered(_) | Report::Quiet => 0,
+    };
+    stats.send_errno_active.store(active, Relaxed);
+    report
+}
+
 pub(crate) async fn run(stats: Arc<Stats>, mut shutdown: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -104,9 +125,9 @@ pub(crate) async fn run(stats: Arc<Stats>, mut shutdown: watch::Receiver<bool>) 
             _ = tick.tick() => {}
             _ = shutdown.changed() => return,
         }
-        let errno = stats.last_send_errno.load(Relaxed);
+        let report = step(&mut watch, &stats);
         let send_errors = stats.send_errors.load(Relaxed);
-        match watch.observe(errno, send_errors) {
+        match report {
             Report::Failing(code) => match hint(code) {
                 Some(h) => tracing::warn!(
                     errno = code,
@@ -124,21 +145,9 @@ pub(crate) async fn run(stats: Arc<Stats>, mut shutdown: watch::Receiver<bool>) 
             },
             Report::Recovered(code) => {
                 tracing::info!(errno = code, send_errors, "lighting sends recovered");
-                clear(&stats, errno);
             }
-            Report::Quiet => clear(&stats, errno),
-            Report::StillFailing => {}
+            Report::Quiet | Report::StillFailing => {}
         }
-    }
-}
-
-/// Reset the errno once failures have stopped, unless the lighting thread
-/// stored a different one since we sampled it.
-fn clear(stats: &Stats, observed: i32) {
-    if observed != 0 {
-        let _ = stats
-            .last_send_errno
-            .compare_exchange(observed, 0, Relaxed, Relaxed);
     }
 }
 
@@ -201,16 +210,97 @@ mod tests {
             assert!(hint(libc::EACCES).unwrap().contains("broadcast"));
             assert!(hint(libc::ECONNREFUSED).is_none());
         }
+        #[cfg(target_os = "linux")] // fixed Linux errno values (the Pi / N100 targets)
+        {
+            const EACCES: i32 = 13;
+            const ENETUNREACH: i32 = 101;
+            const ECONNREFUSED: i32 = 111;
+            const EHOSTUNREACH: i32 = 113;
+            assert!(hint(EHOSTUNREACH).unwrap().contains("routing"));
+            assert!(hint(ENETUNREACH).unwrap().contains("routing"));
+            assert!(hint(EACCES).unwrap().contains("broadcast"));
+            assert!(hint(ECONNREFUSED).is_none());
+            assert!(
+                describe(EHOSTUNREACH)
+                    .to_lowercase()
+                    .contains("no route to host")
+            );
+        }
+        #[cfg(windows)] // Winsock codes
+        {
+            const WSAEACCES: i32 = 10013;
+            const WSAEHOSTUNREACH: i32 = 10065;
+            const WSAECONNREFUSED: i32 = 10061;
+            assert!(hint(WSAEHOSTUNREACH).unwrap().contains("routing"));
+            assert!(hint(WSAEACCES).unwrap().contains("broadcast"));
+            assert!(hint(WSAECONNREFUSED).is_none());
+        }
         assert!(hint(NO_OS_ERRNO).is_none());
     }
 
+    /// Regression: a one-frame failure must be logged and shown. Before the
+    /// single-writer protocol, a sample landing between the count bump and the
+    /// errno store saw `StillFailing` with errno 0. The next quiet sample then
+    /// cleared the errno, so the failure was never logged.
     #[test]
-    fn should_clear_errno_only_if_unchanged_since_sampled() {
+    fn should_log_and_show_a_single_transient_failure() {
         let stats = Stats::default();
-        stats.last_send_errno.store(65, Relaxed);
-        clear(&stats, 13); // lighting stored a newer errno: keep it
-        assert_eq!(stats.last_send_errno.load(Relaxed), 65);
-        clear(&stats, 65);
-        assert_eq!(stats.last_send_errno.load(Relaxed), 0);
+        let mut w = SendErrorWatch::default();
+        assert_eq!(step(&mut w, &stats), Report::Quiet);
+
+        stats.record_send_failures(1, 113);
+        assert_eq!(step(&mut w, &stats), Report::Failing(113));
+        assert_eq!(stats.send_errno_active.load(Relaxed), 113);
+
+        assert_eq!(step(&mut w, &stats), Report::Recovered(113));
+        assert_eq!(stats.send_errno_active.load(Relaxed), 0);
+        assert_eq!(
+            stats.last_send_errno.load(Relaxed),
+            113,
+            "raw errno is never cleared"
+        );
+        assert_eq!(step(&mut w, &stats), Report::Quiet);
+    }
+
+    /// Regression: the same errno recurring right after recovery must warn
+    /// again. The old compare-and-swap clear could erase it (ABA on the value).
+    #[test]
+    fn should_warn_again_when_the_same_errno_recurs_after_recovery() {
+        let stats = Stats::default();
+        let mut w = SendErrorWatch::default();
+        stats.record_send_failures(3, 13);
+        assert_eq!(step(&mut w, &stats), Report::Failing(13));
+        assert_eq!(step(&mut w, &stats), Report::Recovered(13));
+        stats.record_send_failures(1, 13);
+        assert_eq!(step(&mut w, &stats), Report::Failing(13));
+        assert_eq!(stats.send_errno_active.load(Relaxed), 13);
+    }
+
+    /// The publish/sample pair under real concurrency: a sample that sees a
+    /// failure count must also see an errno (release/acquire pairing).
+    #[test]
+    fn should_never_sample_failures_without_an_errno() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed as R};
+        let stats = Arc::new(Stats::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, d) = (stats.clone(), done.clone());
+        let writer = std::thread::spawn(move || {
+            for i in 0..200_000u32 {
+                s.record_send_failures(1, if i % 2 == 0 { 13 } else { 65 });
+            }
+            d.store(true, R);
+        });
+        let mut samples = 0u64;
+        while !done.load(R) {
+            let (count, errno) = stats.sample_send_failures();
+            assert!(
+                count == 0 || errno != 0,
+                "count {count} sampled without its errno"
+            );
+            samples += 1;
+        }
+        writer.join().unwrap();
+        assert!(samples > 0);
+        assert_eq!(stats.sample_send_failures().0, 200_000);
     }
 }

@@ -1,18 +1,27 @@
 //! Lock-free telemetry counters shared by all planes. Real-time threads only
 //! ever do `fetch_add`/`store` with `Relaxed` ordering here; never log.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicI32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 macro_rules! stats {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {
         #[derive(Debug, Default)]
         pub struct Stats {
             $($(#[$m])* pub $name: AtomicU64,)*
-            /// Raw OS errno of the most recent failed lighting send (`0` = none
-            /// outstanding, [`NO_OS_ERRNO`] = failed without an OS error). The
-            /// lighting thread only ever stores into it; the send-error watcher
-            /// logs it and clears it once failures stop.
+            /// Raw OS errno of the most recent failed lighting send (`0` = no
+            /// failure yet, [`NO_OS_ERRNO`] = failed without an OS error).
+            /// Single writer: the lighting thread, via
+            /// [`Stats::record_send_failures`]. It is never cleared, so it can be
+            /// stale; use [`Stats::send_errno_active`] for "failing now".
             pub last_send_errno: AtomicI32,
+            /// Errno of the failure episode in progress, `0` when sends are
+            /// healthy. Single writer: the send-error watcher (`send_errors.rs`),
+            /// which sets it while `send_errors` is rising and resets it after
+            /// a quiet sample. Telemetry and the dashboard read this one.
+            pub send_errno_active: AtomicI32,
         }
 
         /// Plain copy of [`Stats`] at one instant.
@@ -21,6 +30,8 @@ macro_rules! stats {
             $($(#[$m])* pub $name: u64,)*
             /// See [`Stats::last_send_errno`].
             pub last_send_errno: i32,
+            /// See [`Stats::send_errno_active`].
+            pub send_errno_active: i32,
         }
 
         impl Stats {
@@ -28,6 +39,7 @@ macro_rules! stats {
                 StatsSnapshot {
                     $($name: self.$name.load(Relaxed),)*
                     last_send_errno: self.last_send_errno.load(Relaxed),
+                    send_errno_active: self.send_errno_active.load(Relaxed),
                 }
             }
         }
@@ -110,6 +122,27 @@ stats! {
 /// Stored in [`Stats::last_send_errno`] when a send failed without an OS
 /// error code (e.g. an IPv6 target with no IPv6 socket).
 pub const NO_OS_ERRNO: i32 = -1;
+
+impl Stats {
+    /// Lighting thread (real-time): account `failed` sends whose last errno
+    /// was `errno`. The errno is stored *before* the count is bumped with
+    /// `Release`, pairing with the `Acquire` in
+    /// [`Stats::sample_send_failures`]: a sample that sees the new count is
+    /// guaranteed to see this errno (or a newer one), on any CPU.
+    pub(crate) fn record_send_failures(&self, failed: u64, errno: i32) {
+        if failed > 0 {
+            self.last_send_errno.store(errno, Relaxed);
+            self.send_errors.fetch_add(failed, Release);
+        }
+    }
+
+    /// Watcher (non-real-time): `(send_errors, last_send_errno)`, read count
+    /// first (`Acquire`) so the errno is never older than the count.
+    pub(crate) fn sample_send_failures(&self) -> (u64, i32) {
+        let count = self.send_errors.load(Acquire);
+        (count, self.last_send_errno.load(Relaxed))
+    }
+}
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {
     c.fetch_add(n, Relaxed);
