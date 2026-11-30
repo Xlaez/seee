@@ -14,6 +14,7 @@ pub mod audio;
 #[cfg(feature = "audio")]
 pub mod audio_kira;
 mod core_thread;
+mod io_artnet;
 mod io_osc;
 mod io_serial;
 mod lighting;
@@ -36,6 +37,7 @@ use tokio::sync::watch;
 
 use crate::audio::{AudioBackend, AudioControl, NullAudio};
 use crate::core_thread::{CoreCommand, CoreThread};
+pub use crate::io_artnet::DiscoveredNode;
 use crate::lighting::LightingThread;
 use crate::stats::Stats;
 pub use crate::stats::StatsSnapshot;
@@ -278,6 +280,34 @@ impl Daemon {
         }
         drop((view_rx, event_tx));
 
+        // ---- Art-Net discovery (I/O plane → pacer via triple buffer)
+        let (artnet_nodes_tx, artnet_nodes_rx) = watch::channel(Arc::new(Vec::new()));
+        let discovered_routes = match snapshot.artnet_discovery {
+            Some(cfg) => {
+                let sock = std::net::UdpSocket::bind(cfg.listen)
+                    .with_context(|| format!("binding Art-Net discovery on {}", cfg.listen))?;
+                sock.set_broadcast(true)?;
+                sock.set_nonblocking(true)?;
+                let local = sock.local_addr()?;
+                let (routes_in, routes_out) =
+                    triple_buffer::triple_buffer(&io_artnet::Routes::default());
+                runtime.spawn(
+                    io_artnet::Discovery {
+                        cfg,
+                        socket: tokio::net::UdpSocket::from_std(sock)?,
+                        routes: routes_in,
+                        nodes: artnet_nodes_tx,
+                        stats: stats.clone(),
+                        shutdown: shutdown_rx.clone(),
+                    }
+                    .run(),
+                );
+                tracing::info!("Art-Net discovery on {local}, polling {}", cfg.poll_target);
+                Some(routes_out)
+            }
+            None => None,
+        };
+
         let web_addr = if snapshot.web.enabled {
             let listener = std::net::TcpListener::bind(snapshot.web.bind)
                 .with_context(|| format!("binding web control plane on {}", snapshot.web.bind))?;
@@ -287,7 +317,7 @@ impl Daemon {
             web::spawn(
                 &runtime,
                 listener,
-                web::WebState::new(installer.clone(), stats.clone(), epoch),
+                web::WebState::new(installer.clone(), stats.clone(), epoch, artnet_nodes_rx),
                 tel_out,
                 snapshot.web.telemetry_hz,
                 shutdown_rx.clone(),
@@ -300,10 +330,16 @@ impl Daemon {
         drop(shutdown_rx);
 
         // ---- outputs + core
-        let lighting =
-            LightingThread::new(&snapshot, frames_out, stats.clone(), running.clone(), epoch)
-                .context("opening lighting output sockets")?
-                .spawn()?;
+        let lighting = LightingThread::new(
+            &snapshot,
+            frames_out,
+            discovered_routes,
+            stats.clone(),
+            running.clone(),
+            epoch,
+        )
+        .context("opening lighting output sockets")?
+        .spawn()?;
         let audio = audio::spawn(
             audio_backend,
             audio_rx,

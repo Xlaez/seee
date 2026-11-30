@@ -51,6 +51,12 @@ stats! {
     failovers,
     /// Snapshots installed after boot.
     snapshots_installed,
+    /// ArtPoll packets sent by discovery.
+    artnet_polls_sent,
+    /// ArtPollReply packets received.
+    artnet_replies,
+    /// Art-Net nodes currently in the discovery table.
+    artnet_nodes,
     /// Lighting frames emitted by the pacer (one per paced tick).
     lighting_frames,
     /// UDP packets successfully sent (all protocols/universes/targets).

@@ -24,6 +24,7 @@ use serde::Serialize;
 use show_core::{ConfigError, NodeHealth, Telemetry};
 use tokio::sync::watch;
 
+use crate::io_artnet::NodeList;
 use crate::stats::{Stats, StatsSnapshot};
 use crate::{ApplyError, InstallError, Installer};
 
@@ -37,17 +38,24 @@ pub(crate) struct WebState {
     stats: Arc<Stats>,
     epoch: Instant,
     telemetry: watch::Receiver<Arc<str>>,
+    artnet_nodes: watch::Receiver<NodeList>,
 }
 
 impl WebState {
     /// The telemetry receiver is attached in [`spawn`].
-    pub(crate) fn new(installer: Arc<Installer>, stats: Arc<Stats>, epoch: Instant) -> Self {
+    pub(crate) fn new(
+        installer: Arc<Installer>,
+        stats: Arc<Stats>,
+        epoch: Instant,
+        artnet_nodes: watch::Receiver<NodeList>,
+    ) -> Self {
         let (_, telemetry) = watch::channel(Arc::from("{}"));
         Self {
             installer,
             stats,
             epoch,
             telemetry,
+            artnet_nodes,
         }
     }
 }
@@ -109,7 +117,19 @@ struct TelemetryMsg<'a> {
     nodes: Vec<NodeMsg<'a>>,
     universes: Vec<UniverseMsg<'a>>,
     cues: Vec<CueMsg<'a>>,
+    artnet_nodes: Vec<ArtNetNodeMsg>,
     stats: StatsSnapshot,
+}
+
+#[derive(Serialize)]
+struct ArtNetNodeMsg {
+    ip: String,
+    port: u16,
+    bind_index: u8,
+    short_name: String,
+    long_name: String,
+    universes: Vec<u16>,
+    last_seen_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -178,6 +198,20 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
                     raw: n.raw,
                     since_last_ms: n.since_last.map(|d| d.as_millis() as u64),
                 }
+            })
+            .collect(),
+        artnet_nodes: state
+            .artnet_nodes
+            .borrow()
+            .iter()
+            .map(|n| ArtNetNodeMsg {
+                ip: n.addr.ip().to_string(),
+                port: n.addr.port(),
+                bind_index: n.bind_index,
+                short_name: n.short_name.clone(),
+                long_name: n.long_name.clone(),
+                universes: n.universes.clone(),
+                last_seen_ms: n.last_seen.elapsed().as_millis() as u64,
             })
             .collect(),
         cues: snap

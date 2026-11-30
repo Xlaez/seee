@@ -161,6 +161,38 @@ pub struct OutputConfig {
     pub artnet: Vec<ArtNetOutputConfig>,
     #[serde(default)]
     pub sacn: Vec<SacnOutputConfig>,
+    /// ArtPoll discovery: unicast ArtDmx to nodes that announce our universes.
+    pub artnet_discovery: Option<ArtNetDiscoveryConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtNetDiscoveryConfig {
+    /// Where ArtPoll is sent: the limited or directed broadcast address.
+    #[serde(default = "default_poll_target")]
+    pub poll_target: SocketAddr,
+    /// Local socket polls are sent from and ArtPollReplies are received on
+    /// (nodes reply to port 6454).
+    #[serde(default = "default_discovery_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_poll_interval")]
+    pub interval_ms: u64,
+    /// Forget a node not heard from for this long.
+    #[serde(default = "default_node_timeout")]
+    pub node_timeout_ms: u64,
+}
+
+fn default_poll_target() -> SocketAddr {
+    SocketAddr::from(([255, 255, 255, 255], crate::protocol::artnet::PORT))
+}
+fn default_discovery_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], crate::protocol::artnet::PORT))
+}
+fn default_poll_interval() -> u64 {
+    2_500
+}
+fn default_node_timeout() -> u64 {
+    8_000
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +312,7 @@ pub struct ShowSnapshot {
     pub osc: Option<OscInputConfig>,
     pub artnet: Vec<ArtNetOutputConfig>,
     pub sacn: Vec<SacnOutput>,
+    pub artnet_discovery: Option<ArtNetDiscoveryConfig>,
     pub nodes: Vec<NodeSpec>,
     pub routes: Vec<RouteSpec>,
     /// Sorted, de-duplicated universes referenced by routes; defines frame layout.
@@ -345,6 +378,7 @@ impl ShowSnapshot {
             && self.osc == other.osc
             && self.serial == other.serial
             && self.web == other.web
+            && self.artnet_discovery == other.artnet_discovery
             && self.artnet == other.artnet
             && self.sacn == other.sacn
     }
@@ -368,6 +402,10 @@ impl ShowConfig {
             osc.bind = lo(osc.bind);
         }
         self.web.bind = lo(self.web.bind);
+        if let Some(d) = &mut self.output.artnet_discovery {
+            d.poll_target = lo(d.poll_target);
+            d.listen = lo(d.listen);
+        }
         for a in &mut self.output.artnet {
             a.target = lo(a.target);
         }
@@ -564,6 +602,17 @@ impl ShowConfig {
 
         let audio_cues = compile_cues(&self.audio_cues, &ids, &mut errs);
 
+        if let Some(d) = &self.output.artnet_discovery {
+            if !(100..=60_000).contains(&d.interval_ms) {
+                errs.push("output.artnet_discovery.interval_ms must be within 100..=60000".into());
+            }
+            if d.node_timeout_ms <= d.interval_ms {
+                errs.push("output.artnet_discovery.node_timeout_ms must exceed interval_ms".into());
+            }
+            if d.poll_target.port() == 0 {
+                errs.push("output.artnet_discovery.poll_target needs a port (usually 6454)".into());
+            }
+        }
         if !(1..=30).contains(&self.web.telemetry_hz) {
             errs.push(format!(
                 "web.telemetry_hz = {} must be within 1..=30",
@@ -589,6 +638,7 @@ impl ShowConfig {
             osc: self.input.osc.clone(),
             artnet: self.output.artnet.clone(),
             sacn: sacn_out,
+            artnet_discovery: self.output.artnet_discovery,
             nodes,
             routes,
             universes,
@@ -777,6 +827,13 @@ mod tests {
 
     #[test]
     fn loopback_rewrites_endpoints() {
+        let disc = ShowConfig::from_toml("[output.artnet_discovery]\n")
+            .unwrap()
+            .into_loopback();
+        let d = disc.output.artnet_discovery.unwrap();
+        assert_eq!(d.poll_target.to_string(), "127.0.0.1:6454");
+        assert_eq!(d.listen.to_string(), "127.0.0.1:6454");
+        assert!(disc.compile().unwrap().artnet_discovery.is_some());
         let cfg = ShowConfig::from_toml(GOOD).unwrap().into_loopback();
         assert_eq!(
             cfg.output.sacn[0].target.unwrap().to_string(),
