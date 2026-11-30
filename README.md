@@ -1,10 +1,8 @@
 # showrunner
 
-A local-first, headless live show controller written in Rust. One binary
-takes sensor input (OSC today; serial, MIDI and MQTT next) and drives
-lighting (Art-Net 4 and sACN/E1.31) and audio. It runs on a Raspberry Pi, an
-N100 mini-PC, macOS or Windows. It has no license dongles, no output caps and
-no universe limits.
+[![Fund my work on FLOSSAfrica](https://flossafrica.com/badge.svg)](https://flossafrica.com/m/xlaez?p=seee)
+
+Connect sensors, phones, and MIDI gear directly to your lights and sound—without heavy software or expensive licenses. Run it on a Mac, Windows PC, or Raspberry Pi, monitor it from your browser, and let it run the room. Built for interactive installations and live stages: no dongles, no output caps, no universe limits.
 
 > **Status: Milestone 2.** OSC, USB-serial, MQTT and MIDI sensors feed
 > smoothing and a watchdog. They drive Art-Net (static targets or ArtPoll
