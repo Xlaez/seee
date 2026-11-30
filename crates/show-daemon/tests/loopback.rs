@@ -371,8 +371,14 @@ fn lighting_emission_is_capped_at_44hz() {
                 }
                 max_in_window = max_in_window.max(i - j + 1);
             }
+            // Receive timestamps come from an ordinary (unpromoted) capture
+            // thread. On GitHub's macOS VMs such threads wake 30-73 ms late,
+            // so queued packets get stamped in a burst (49 observed). The cap
+            // itself is enforced by the exact send-side count above and the
+            // Pacer unit tests; this check only guards against gross bursts.
+            let receive_slack = if cfg!(target_os = "macos") { 4 } else { 0 };
             assert!(
-                max_in_window <= 46,
+                max_in_window <= 46 + receive_slack,
                 "{proto} U{u}: {max_in_window} packets in 1 s"
             );
 

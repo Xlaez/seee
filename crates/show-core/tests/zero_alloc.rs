@@ -75,6 +75,18 @@ const SHOW: &str = r#"
     node = "a"
     universe = 1
     channels = [1, 512]
+    [[audio_cue]]
+    id = "bed"
+    file = "bed.ogg"
+    node = "a"
+    loop = true
+    gain = [0.1, 1.0]
+    failover_gain = 0.0
+    [[audio_cue]]
+    id = "hit"
+    file = "hit.wav"
+    node = "a"
+    trigger = "rising"
     [[route]]
     node = "b"
     universe = 300
@@ -98,6 +110,7 @@ fn engine_tick_and_encoders_do_not_allocate() {
 
     let n = count_allocs(|| {
         let mut sent = 0usize;
+        let mut audio_cmds = 0usize;
         // 600 ticks = 10 s of show time: live → failover → fallback → recovery.
         for i in 0..600u32 {
             let now = tick * i;
@@ -106,6 +119,7 @@ fn engine_tick_and_encoders_do_not_allocate() {
             }
             engine.ingest_sensor(1, NodeIdx(1), 0.5, now);
             engine.tick(now, &mut frame);
+            engine.tick_audio(&mut |_cmd| audio_cmds += 1);
             if i % 3 == 0 {
                 engine.write_telemetry(now, &mut telemetry);
                 telemetry.frame.copy_from(&frame);
@@ -121,12 +135,71 @@ fn engine_tick_and_encoders_do_not_allocate() {
             }
         }
         assert!(sent > 0);
+        assert!(audio_cmds > 10, "test must exercise audio cues");
     });
     assert_eq!(n, 0, "real-time path performed {n} heap (de)allocations");
     assert!(
         engine.counters().failovers >= 1,
         "test must exercise failover"
     );
+}
+
+#[test]
+fn art_net_discovery_wire_path_does_not_allocate() {
+    use show_core::protocol::artnet::{
+        NodeAdvert, encode_art_poll, encode_art_poll_reply, is_art_poll, parse_art_poll_reply,
+    };
+    let advert = NodeAdvert {
+        ip: [10, 0, 0, 7],
+        port: 6454,
+        short_name: "node",
+        long_name: "a node",
+        net_switch: 0,
+        sub_switch: 1,
+        outputs: &[0, 1, 2, 3],
+        bind_index: 0,
+    };
+    let reply = encode_art_poll_reply(&advert);
+    let n = count_allocs(|| {
+        let mut total = 0u32;
+        for _ in 0..100 {
+            let poll = encode_art_poll();
+            assert!(is_art_poll(&poll));
+            let r = parse_art_poll_reply(&reply).unwrap();
+            total += r
+                .output_universes()
+                .map(|u| u32::from(u.get()))
+                .sum::<u32>();
+            let _ = encode_art_poll_reply(&advert);
+        }
+        assert!(total > 0);
+    });
+    assert_eq!(
+        n, 0,
+        "ArtPoll/ArtPollReply path performed {n} heap (de)allocations"
+    );
+}
+
+#[test]
+fn midi_parser_does_not_allocate() {
+    use show_core::protocol::midi::MidiParser;
+    let stream: &[u8] = &[
+        0xF8, 0xB0, 74, 127, 74, 64, 0xF0, 1, 2, 0xF7, 0x99, 36, 100, 36, 0, 5,
+    ];
+    let mut p = MidiParser::new();
+    let n = count_allocs(|| {
+        let mut msgs = 0;
+        for _ in 0..200 {
+            for &b in stream {
+                if let Some(m) = p.push(b) {
+                    msgs += 1;
+                    let _ = m.to_sensor();
+                }
+            }
+        }
+        assert!(msgs > 0);
+    });
+    assert_eq!(n, 0, "MIDI parser performed {n} heap (de)allocations");
 }
 
 #[test]

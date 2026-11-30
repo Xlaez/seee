@@ -9,9 +9,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::audio::{self, CueState, NodeView};
 use crate::config::ShowSnapshot;
 use crate::dmx::DmxFrame;
-use crate::event::{ControlEvent, NodeIdx};
+use crate::event::{AudioCommand, ControlEvent, NodeIdx};
 
 /// Health of a sensor node as seen by the watchdog.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,11 +72,13 @@ pub struct Engine {
     snapshot: Arc<ShowSnapshot>,
     generation: u64,
     nodes: Vec<NodeState>,
+    cues: Vec<CueState>,
     counters: EngineCounters,
 }
 
 impl Engine {
     pub fn new(snapshot: Arc<ShowSnapshot>, generation: u64) -> Self {
+        let snapshot_cues = snapshot.audio_cues.len();
         let nodes = snapshot
             .nodes
             .iter()
@@ -85,6 +88,7 @@ impl Engine {
             snapshot,
             generation,
             nodes,
+            cues: vec![CueState::default(); snapshot_cues],
             counters: EngineCounters::default(),
         }
     }
@@ -116,7 +120,20 @@ impl Engine {
                     .unwrap_or_else(|| NodeState::boot(spec.fallback))
             })
             .collect();
+        let cues = snapshot
+            .audio_cues
+            .iter()
+            .map(|spec| {
+                self.snapshot
+                    .audio_cues
+                    .iter()
+                    .position(|old| old.key == spec.key)
+                    .map(|old| self.cues[old])
+                    .unwrap_or_default()
+            })
+            .collect();
         self.nodes = nodes;
+        self.cues = cues;
         self.snapshot = snapshot;
         self.generation = generation;
     }
@@ -219,6 +236,30 @@ impl Engine {
         }
     }
 
+    /// Evaluate audio cues for this tick (call after [`Engine::tick`]).
+    /// Emits [`AudioCommand`]s; allocation-free.
+    pub fn tick_audio(&mut self, emit: &mut impl FnMut(AudioCommand)) {
+        let snap = &*self.snapshot;
+        for (spec, st) in snap.audio_cues.iter().zip(self.cues.iter_mut()) {
+            let view = match spec.node {
+                Some(n) => {
+                    let node = &self.nodes[usize::from(n.0)];
+                    NodeView {
+                        value: node.output,
+                        live: node.health() == NodeHealth::Live,
+                        fade: snap.nodes[usize::from(n.0)].fade,
+                    }
+                }
+                None => NodeView {
+                    value: 1.0,
+                    live: true,
+                    fade: Duration::ZERO,
+                },
+            };
+            audio::step(spec, st, view, emit);
+        }
+    }
+
     pub fn node_output(&self, node: NodeIdx) -> Option<f32> {
         self.nodes.get(usize::from(node.0)).map(|s| s.output)
     }
@@ -234,6 +275,15 @@ impl Engine {
         out.at = now;
         if out.nodes.len() != self.nodes.len() {
             out.nodes.resize(self.nodes.len(), NodeTelemetry::default());
+        }
+        if out.cues.len() != self.cues.len() {
+            out.cues.resize(self.cues.len(), CueTelemetry::default());
+        }
+        for (dst, st) in out.cues.iter_mut().zip(&self.cues) {
+            *dst = CueTelemetry {
+                playing: st.playing,
+                gain: st.sent_gain,
+            };
         }
         for (dst, st) in out.nodes.iter_mut().zip(&self.nodes) {
             *dst = NodeTelemetry {
@@ -269,6 +319,14 @@ pub struct NodeTelemetry {
     pub since_last: Option<Duration>,
 }
 
+/// Per-cue audio state as reported to the control plane.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CueTelemetry {
+    pub playing: bool,
+    /// Last gain sent to the audio engine.
+    pub gain: f32,
+}
+
 /// A point-in-time copy of engine state, published by the core thread at
 /// `web.telemetry_hz` through a triple buffer. Indices in `nodes` follow the
 /// snapshot of `generation`.
@@ -278,6 +336,8 @@ pub struct Telemetry {
     /// Engine time of the sample.
     pub at: Duration,
     pub nodes: Vec<NodeTelemetry>,
+    /// Indices follow `ShowSnapshot::audio_cues` of `generation`.
+    pub cues: Vec<CueTelemetry>,
     pub frame: DmxFrame,
 }
 
@@ -449,6 +509,91 @@ mod tests {
         f.universes[0].data[0] = 9;
         copy.copy_from(&f);
         assert_eq!(copy.universes[0].data[0], 9);
+    }
+
+    const CUE_SHOW: &str = r#"
+        [[node]]
+        id = "door"
+        protocol = "osc"
+        address = "/door"
+        ttl_ms = 100
+        smoothing = 1.0
+        fallback = 0.0
+        fade_ms = 400
+        [[audio_cue]]
+        id = "chime"
+        file = "chime.wav"
+        node = "door"
+        trigger = "rising"
+        threshold = 0.5
+        [[audio_cue]]
+        id = "bed"
+        file = "bed.ogg"
+        node = "door"
+        loop = true
+        gain = [0.2, 1.0]
+        failover_gain = 0.0
+    "#;
+
+    fn audio_run(e: &mut Engine, f: &mut DmxFrame, now: Duration) -> Vec<AudioCommand> {
+        let mut out = Vec::new();
+        e.tick(now, f);
+        e.tick_audio(&mut |c| out.push(c));
+        out
+    }
+
+    #[test]
+    fn audio_cues_trigger_attenuate_on_failover_and_survive_swaps() {
+        use crate::event::CueKey;
+        let snap = Arc::new(ShowConfig::parse_and_compile(CUE_SHOW).unwrap());
+        let mut e = Engine::new(snap, 1);
+        let mut f = DmxFrame::default();
+        let (chime, bed) = (CueKey::from_id("chime"), CueKey::from_id("bed"));
+        let ms = Duration::from_millis;
+
+        // Boot: the bed starts silent (node still waiting → failover_gain 0.0).
+        let boot = audio_run(&mut e, &mut f, ms(0));
+        assert!(
+            matches!(boot[..], [AudioCommand::Play { cue, looped: true, gain: 0.0, .. }] if cue == bed),
+            "{boot:?}"
+        );
+
+        // Door opens: chime fires once, bed follows gain to 1.0 (node now live).
+        e.ingest_sensor(1, NodeIdx(0), 1.0, ms(10));
+        let open = audio_run(&mut e, &mut f, ms(10));
+        assert!(
+            open.iter()
+                .any(|c| matches!(c, AudioCommand::Play { cue, .. } if *cue == chime))
+        );
+        assert!(open.iter().any(|c| matches!(c, AudioCommand::SetGain { cue, gain, .. } if *cue == bed && (gain - 1.0).abs() < 1e-6)), "{open:?}");
+        e.ingest_sensor(1, NodeIdx(0), 1.0, ms(50));
+        assert!(
+            audio_run(&mut e, &mut f, ms(50)).is_empty(),
+            "steady state is quiet"
+        );
+
+        // Sensor dies: after TTL the bed attenuates to 0 over the node's fade.
+        let dead = audio_run(&mut e, &mut f, ms(200));
+        assert!(
+            matches!(dead[..], [AudioCommand::SetGain { cue, gain: 0.0, tween_ms: 400 }] if cue == bed),
+            "{dead:?}"
+        );
+
+        // Hot-swap keeping both cues: nothing restarts.
+        let snap2 = Arc::new(
+            ShowConfig::parse_and_compile(&CUE_SHOW.replace("threshold = 0.5", "threshold = 0.6"))
+                .unwrap(),
+        );
+        e.install(snap2, 2);
+        assert!(
+            audio_run(&mut e, &mut f, ms(220))
+                .iter()
+                .all(|c| !matches!(c, AudioCommand::Play { .. }))
+        );
+        let mut t = Telemetry::default();
+        e.write_telemetry(ms(220), &mut t);
+        assert_eq!(t.cues.len(), 2);
+        assert!(t.cues[1].playing && t.cues[1].gain == 0.0, "{:?}", t.cues);
     }
 
     #[test]

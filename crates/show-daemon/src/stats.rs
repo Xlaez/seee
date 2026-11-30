@@ -37,6 +37,28 @@ stats! {
     serial_connects,
     /// Serial ports lost after being open (cable yanked, device reset).
     serial_disconnects,
+    /// MQTT PUBLISH packets received.
+    mqtt_messages,
+    /// MQTT payloads that were not a finite number.
+    mqtt_malformed,
+    /// MQTT messages on a topic no node maps.
+    mqtt_unmapped,
+    /// Successful MQTT broker connections (initial + reconnects).
+    mqtt_connects,
+    /// MQTT broker connections lost after being established.
+    mqtt_disconnects,
+    /// Complete MIDI messages parsed (any kind).
+    midi_messages,
+    /// Orphan / truncated MIDI bytes skipped by the parser.
+    midi_malformed,
+    /// MIDI CC / notes no node maps.
+    midi_unmapped,
+    /// MIDI chunks dropped because the parse queue was full.
+    midi_dropped,
+    /// Hardware MIDI port connections (initial + reconnects).
+    midi_connects,
+    /// Hardware MIDI ports that disappeared after connecting.
+    midi_disconnects,
     /// Events handed to the core.
     events_sent,
     /// Events dropped because the core's bounded channel was full.
@@ -51,6 +73,12 @@ stats! {
     failovers,
     /// Snapshots installed after boot.
     snapshots_installed,
+    /// ArtPoll packets sent by discovery.
+    artnet_polls_sent,
+    /// ArtPollReply packets received.
+    artnet_replies,
+    /// Art-Net nodes currently in the discovery table.
+    artnet_nodes,
     /// Lighting frames emitted by the pacer (one per paced tick).
     lighting_frames,
     /// UDP packets successfully sent (all protocols/universes/targets).
@@ -59,6 +87,10 @@ stats! {
     send_errors,
     /// Audio commands consumed by the audio backend.
     audio_commands,
+    /// Audio commands dropped because the core → audio ring was full.
+    audio_dropped,
+    /// Sound files that failed to load/decode.
+    audio_load_errors,
 }
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {

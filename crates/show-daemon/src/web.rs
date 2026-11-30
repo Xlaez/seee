@@ -24,6 +24,7 @@ use serde::Serialize;
 use show_core::{ConfigError, NodeHealth, Telemetry};
 use tokio::sync::watch;
 
+use crate::io_artnet::NodeList;
 use crate::stats::{Stats, StatsSnapshot};
 use crate::{ApplyError, InstallError, Installer};
 
@@ -37,17 +38,24 @@ pub(crate) struct WebState {
     stats: Arc<Stats>,
     epoch: Instant,
     telemetry: watch::Receiver<Arc<str>>,
+    artnet_nodes: watch::Receiver<NodeList>,
 }
 
 impl WebState {
     /// The telemetry receiver is attached in [`spawn`].
-    pub(crate) fn new(installer: Arc<Installer>, stats: Arc<Stats>, epoch: Instant) -> Self {
+    pub(crate) fn new(
+        installer: Arc<Installer>,
+        stats: Arc<Stats>,
+        epoch: Instant,
+        artnet_nodes: watch::Receiver<NodeList>,
+    ) -> Self {
         let (_, telemetry) = watch::channel(Arc::from("{}"));
         Self {
             installer,
             stats,
             epoch,
             telemetry,
+            artnet_nodes,
         }
     }
 }
@@ -108,7 +116,27 @@ struct TelemetryMsg<'a> {
     uptime_ms: u64,
     nodes: Vec<NodeMsg<'a>>,
     universes: Vec<UniverseMsg<'a>>,
+    cues: Vec<CueMsg<'a>>,
+    artnet_nodes: Vec<ArtNetNodeMsg>,
     stats: StatsSnapshot,
+}
+
+#[derive(Serialize)]
+struct ArtNetNodeMsg {
+    ip: String,
+    port: u16,
+    bind_index: u8,
+    short_name: String,
+    long_name: String,
+    universes: Vec<u16>,
+    last_seen_ms: u64,
+}
+
+#[derive(Serialize)]
+struct CueMsg<'a> {
+    id: &'a str,
+    playing: bool,
+    gain: f32,
 }
 
 #[derive(Serialize)]
@@ -143,7 +171,10 @@ fn status(h: NodeHealth) -> (&'static str, &'static str) {
 /// than the one currently installed (only possible for a frame mid-swap).
 fn render(t: &Telemetry, state: &WebState) -> Option<String> {
     let installed = state.installer.current();
-    if installed.generation != t.generation || installed.snapshot.nodes.len() != t.nodes.len() {
+    if installed.generation != t.generation
+        || installed.snapshot.nodes.len() != t.nodes.len()
+        || installed.snapshot.audio_cues.len() != t.cues.len()
+    {
         return None;
     }
     let snap = &installed.snapshot;
@@ -167,6 +198,30 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
                     raw: n.raw,
                     since_last_ms: n.since_last.map(|d| d.as_millis() as u64),
                 }
+            })
+            .collect(),
+        artnet_nodes: state
+            .artnet_nodes
+            .borrow()
+            .iter()
+            .map(|n| ArtNetNodeMsg {
+                ip: n.addr.ip().to_string(),
+                port: n.addr.port(),
+                bind_index: n.bind_index,
+                short_name: n.short_name.clone(),
+                long_name: n.long_name.clone(),
+                universes: n.universes.clone(),
+                last_seen_ms: n.last_seen.elapsed().as_millis() as u64,
+            })
+            .collect(),
+        cues: snap
+            .audio_cues
+            .iter()
+            .zip(&t.cues)
+            .map(|(spec, c)| CueMsg {
+                id: &spec.id,
+                playing: c.playing,
+                gain: c.gain,
             })
             .collect(),
         universes: t
@@ -256,7 +311,7 @@ struct ApplyOk<'a> {
 #[derive(Serialize)]
 struct ApplyErr {
     ok: bool,
-    /// `parse` | `validation` | `requires_restart` | `unavailable`
+    /// `parse` | `validation` | `audio` | `requires_restart` | `unavailable`
     kind: &'static str,
     errors: Vec<String>,
 }
@@ -294,7 +349,10 @@ async fn post_show(State(state): State<WebState>, body: String) -> Response {
             "requires_restart",
             vec![e.to_string()],
         ),
-        Ok(Err(ApplyError::Install(e @ InstallError::CoreStopped))) => (
+        Ok(Err(ApplyError::Install(InstallError::AudioFiles(errs)))) => {
+            (StatusCode::BAD_REQUEST, "audio", errs)
+        }
+        Ok(Err(ApplyError::Install(e @ (InstallError::CoreStopped | InstallError::Audio(_))))) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             vec![e.to_string()],

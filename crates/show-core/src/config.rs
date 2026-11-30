@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio::{AudioCueConfig, AudioCueSpec, compile_cues};
 use crate::dmx::{SLOTS, Universe};
 use crate::event::NodeIdx;
+use crate::protocol::midi::MidiKey;
 use crate::protocol::sacn;
 
 /// Hard ceiling for lighting refresh: DMX512-A's maximum full-universe rate.
@@ -40,6 +42,8 @@ pub struct ShowConfig {
     pub nodes: Vec<NodeConfig>,
     #[serde(default, rename = "route")]
     pub routes: Vec<RouteConfig>,
+    #[serde(default, rename = "audio_cue")]
+    pub audio_cues: Vec<AudioCueConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +99,12 @@ pub struct InputConfig {
     /// Newline-delimited `<sensor_id>:<value>` serial ports (ESP32/Arduino).
     #[serde(default)]
     pub serial: Vec<SerialInputConfig>,
+    /// MQTT brokers; `protocol = "mqtt"` nodes subscribe to their `address` topic.
+    #[serde(default)]
+    pub mqtt: Vec<MqttInputConfig>,
+    /// MIDI inputs; `protocol = "midi"` nodes map CC / notes via `address`.
+    #[serde(default)]
+    pub midi: Vec<MidiInputConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +114,33 @@ pub struct SerialInputConfig {
     pub path: String,
     #[serde(default = "default_baud_rate")]
     pub baud_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttInputConfig {
+    pub host: String,
+    #[serde(default = "default_mqtt_port")]
+    pub port: u16,
+    /// Defaults to `showrunner-<pid>-<n>` so instances never kick each other.
+    pub client_id: Option<String>,
+    #[serde(default = "default_keep_alive")]
+    pub keep_alive_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiInputConfig {
+    /// Case-insensitive substring of the hardware port name to open
+    /// (requires `--features midi`; re-scanned while missing).
+    pub port: String,
+}
+
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_keep_alive() -> u64 {
+    5
 }
 
 fn default_baud_rate() -> u32 {
@@ -158,6 +195,38 @@ pub struct OutputConfig {
     pub artnet: Vec<ArtNetOutputConfig>,
     #[serde(default)]
     pub sacn: Vec<SacnOutputConfig>,
+    /// ArtPoll discovery: unicast ArtDmx to nodes that announce our universes.
+    pub artnet_discovery: Option<ArtNetDiscoveryConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtNetDiscoveryConfig {
+    /// Where ArtPoll is sent: the limited or directed broadcast address.
+    #[serde(default = "default_poll_target")]
+    pub poll_target: SocketAddr,
+    /// Local socket polls are sent from and ArtPollReplies are received on
+    /// (nodes reply to port 6454).
+    #[serde(default = "default_discovery_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_poll_interval")]
+    pub interval_ms: u64,
+    /// Forget a node not heard from for this long.
+    #[serde(default = "default_node_timeout")]
+    pub node_timeout_ms: u64,
+}
+
+fn default_poll_target() -> SocketAddr {
+    SocketAddr::from(([255, 255, 255, 255], crate::protocol::artnet::PORT))
+}
+fn default_discovery_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], crate::protocol::artnet::PORT))
+}
+fn default_poll_interval() -> u64 {
+    2_500
+}
+fn default_node_timeout() -> u64 {
+    8_000
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -277,6 +346,7 @@ pub struct ShowSnapshot {
     pub osc: Option<OscInputConfig>,
     pub artnet: Vec<ArtNetOutputConfig>,
     pub sacn: Vec<SacnOutput>,
+    pub artnet_discovery: Option<ArtNetDiscoveryConfig>,
     pub nodes: Vec<NodeSpec>,
     pub routes: Vec<RouteSpec>,
     /// Sorted, de-duplicated universes referenced by routes; defines frame layout.
@@ -286,7 +356,14 @@ pub struct ShowSnapshot {
     pub serial: Vec<SerialInputConfig>,
     /// Serial sensor id → node, for the I/O plane.
     pub serial_addresses: HashMap<String, NodeIdx>,
+    pub mqtt: Vec<MqttInputConfig>,
+    /// MQTT topic → node, for the I/O plane.
+    pub mqtt_topics: HashMap<String, NodeIdx>,
+    pub midi: Vec<MidiInputConfig>,
+    /// MIDI CC / note → node, for the I/O plane.
+    pub midi_map: HashMap<MidiKey, NodeIdx>,
     pub web: WebConfig,
+    pub audio_cues: Vec<AudioCueSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -340,7 +417,10 @@ impl ShowSnapshot {
             && self.lighting_hz == other.lighting_hz
             && self.osc == other.osc
             && self.serial == other.serial
+            && self.mqtt == other.mqtt
+            && self.midi == other.midi
             && self.web == other.web
+            && self.artnet_discovery == other.artnet_discovery
             && self.artnet == other.artnet
             && self.sacn == other.sacn
     }
@@ -364,6 +444,13 @@ impl ShowConfig {
             osc.bind = lo(osc.bind);
         }
         self.web.bind = lo(self.web.bind);
+        for m in &mut self.input.mqtt {
+            m.host = "127.0.0.1".into();
+        }
+        if let Some(d) = &mut self.output.artnet_discovery {
+            d.poll_target = lo(d.poll_target);
+            d.listen = lo(d.listen);
+        }
         for a in &mut self.output.artnet {
             a.target = lo(a.target);
         }
@@ -399,6 +486,8 @@ impl ShowConfig {
         let mut ids: HashMap<&str, NodeIdx> = HashMap::new();
         let mut osc_addresses = HashMap::new();
         let mut serial_addresses = HashMap::new();
+        let mut mqtt_topics = HashMap::new();
+        let mut midi_map = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
         if self.nodes.len() > usize::from(u16::MAX) {
             errs.push("too many nodes".into());
@@ -439,9 +528,42 @@ impl ShowConfig {
                         ));
                     }
                 }
-                p => errs.push(format!(
-                    "{at}: protocol `{p}` is not implemented yet (supported: `osc`, `serial`)"
-                )),
+                Protocol::Mqtt => {
+                    match n.address.as_deref() {
+                        Some(t) if !t.is_empty() && !t.contains(['+', '#']) => {
+                            if mqtt_topics.insert(t.to_owned(), idx).is_some() {
+                                errs.push(format!("{at}: MQTT topic `{t}` is used by another node"));
+                            }
+                        }
+                        Some(t) => errs.push(format!(
+                            "{at}: MQTT topic `{t}` must be non-empty and exact (no + or # wildcards)"
+                        )),
+                        None => errs.push(format!("{at}: protocol `mqtt` requires `address` (the topic)")),
+                    }
+                    if self.input.mqtt.is_empty() {
+                        errs.push(format!(
+                            "{at}: protocol `mqtt` requires at least one [[input.mqtt]]"
+                        ));
+                    }
+                }
+                Protocol::Midi => {
+                    match n.address.as_deref().map(MidiKey::parse) {
+                        Some(Ok(key)) => {
+                            if midi_map.insert(key, idx).is_some() {
+                                errs.push(format!("{at}: MIDI `{key}` is used by another node"));
+                            }
+                        }
+                        Some(Err(e)) => errs.push(format!("{at}: {e}")),
+                        None => errs.push(format!(
+                            "{at}: protocol `midi` requires `address` (e.g. \"cc:1:74\" or \"note:10:36\")"
+                        )),
+                    }
+                    if self.input.midi.is_empty() {
+                        errs.push(format!(
+                            "{at}: protocol `midi` requires at least one [[input.midi]]"
+                        ));
+                    }
+                }
             }
             if n.ttl_ms == 0 {
                 errs.push(format!("{at}: ttl_ms must be > 0"));
@@ -558,11 +680,35 @@ impl ShowConfig {
             }
         }
 
+        let audio_cues = compile_cues(&self.audio_cues, &ids, &mut errs);
+
+        if let Some(d) = &self.output.artnet_discovery {
+            if !(100..=60_000).contains(&d.interval_ms) {
+                errs.push("output.artnet_discovery.interval_ms must be within 100..=60000".into());
+            }
+            if d.node_timeout_ms <= d.interval_ms {
+                errs.push("output.artnet_discovery.node_timeout_ms must exceed interval_ms".into());
+            }
+            if d.poll_target.port() == 0 {
+                errs.push("output.artnet_discovery.poll_target needs a port (usually 6454)".into());
+            }
+        }
         if !(1..=30).contains(&self.web.telemetry_hz) {
             errs.push(format!(
                 "web.telemetry_hz = {} must be within 1..=30",
                 self.web.telemetry_hz
             ));
+        }
+        for (i, m) in self.input.mqtt.iter().enumerate() {
+            if m.host.trim().is_empty() || m.port == 0 {
+                errs.push(format!("input.mqtt #{}: host and port are required", i + 1));
+            }
+            if !(1..=3600).contains(&m.keep_alive_s) {
+                errs.push(format!(
+                    "input.mqtt #{}: keep_alive_s must be within 1..=3600",
+                    i + 1
+                ));
+            }
         }
         for (i, sp) in self.input.serial.iter().enumerate() {
             if sp.path.trim().is_empty() {
@@ -583,13 +729,19 @@ impl ShowConfig {
             osc: self.input.osc.clone(),
             artnet: self.output.artnet.clone(),
             sacn: sacn_out,
+            artnet_discovery: self.output.artnet_discovery,
             nodes,
             routes,
             universes,
             osc_addresses,
             serial: self.input.serial.clone(),
             serial_addresses,
+            mqtt: self.input.mqtt.clone(),
+            mqtt_topics,
+            midi: self.input.midi.clone(),
+            midi_map,
             web: self.web,
+            audio_cues,
         })
     }
 }
@@ -680,7 +832,7 @@ mod tests {
             "smoothing",
             "fallback",
             "duplicate node id",
-            "not implemented yet",
+            "protocol `midi` requires",
             "unknown node `ghost`",
             "1-indexed",
             "first <= last",
@@ -727,6 +879,127 @@ mod tests {
     }
 
     #[test]
+    fn audio_cue_validation() {
+        let bad = r#"
+            [[node]]
+            id = "n"
+            protocol = "osc"
+            address = "/n"
+            ttl_ms = 100
+            [[audio_cue]]
+            id = "a"
+            file = "a.aiff"
+            node = "ghost"
+            threshold = 1.5
+            gain = [0.0, 3.0]
+            [[audio_cue]]
+            id = "a"
+            file = "b.wav"
+            trigger = "rising"
+        "#;
+        let err = ShowConfig::parse_and_compile(bad).unwrap_err().to_string();
+        for needle in [
+            ".wav, .ogg",
+            "unknown node `ghost`",
+            "threshold",
+            "gain and failover_gain",
+            "duplicate cue id",
+            "needs a `node`",
+        ] {
+            assert!(err.contains(needle), "missing `{needle}` in {err}");
+        }
+        let ok = "[[audio_cue]]\nid = \"bed\"\nfile = \"bed.FLAC\"\nloop = true\n";
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!(s.audio_cues[0].key, crate::CueKey::from_id("bed"));
+        assert!(s.audio_cues[0].looped);
+    }
+
+    #[test]
+    fn mqtt_nodes_need_exact_topics_and_a_broker() {
+        let ok = r#"
+            [[input.mqtt]]
+            host = "broker.local"
+            [[node]]
+            id = "temp"
+            protocol = "mqtt"
+            address = "venue/hall/temp"
+            ttl_ms = 2000
+        "#;
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!((s.mqtt[0].port, s.mqtt[0].keep_alive_s), (1883, 5));
+        assert_eq!(s.mqtt_topics["venue/hall/temp"], NodeIdx(0));
+        let lo = ShowConfig::from_toml(ok).unwrap().into_loopback();
+        assert_eq!(lo.input.mqtt[0].host, "127.0.0.1");
+
+        let wild = ok.replace("venue/hall/temp", "venue/+/temp");
+        assert!(
+            ShowConfig::parse_and_compile(&wild)
+                .unwrap_err()
+                .to_string()
+                .contains("wildcards")
+        );
+        let no_broker = ok.replace("[[input.mqtt]]\n            host = \"broker.local\"", "");
+        let err = ShowConfig::parse_and_compile(&no_broker)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least one [[input.mqtt]]"), "{err}");
+    }
+
+    #[test]
+    fn midi_nodes_map_cc_and_notes() {
+        let ok = r#"
+            [[input.midi]]
+            port = "nanoKONTROL"
+            [[node]]
+            id = "fader"
+            protocol = "midi"
+            address = "cc:1:74"
+            ttl_ms = 60000
+            [[node]]
+            id = "pad"
+            protocol = "midi"
+            address = "note:10:36"
+            ttl_ms = 60000
+        "#;
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!(
+            s.midi_map[&MidiKey::Cc {
+                channel: 0,
+                controller: 74
+            }],
+            NodeIdx(0)
+        );
+        assert_eq!(
+            s.midi_map[&MidiKey::Note {
+                channel: 9,
+                note: 36
+            }],
+            NodeIdx(1)
+        );
+        let dup = ok.replace("note:10:36", "cc:1:74");
+        assert!(
+            ShowConfig::parse_and_compile(&dup)
+                .unwrap_err()
+                .to_string()
+                .contains("used by another node")
+        );
+        let bad = ok.replace("note:10:36", "note:17:36");
+        assert!(
+            ShowConfig::parse_and_compile(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("1..=16")
+        );
+        let no_input = ok.replace("[[input.midi]]\n            port = \"nanoKONTROL\"", "");
+        assert!(
+            ShowConfig::parse_and_compile(&no_input)
+                .unwrap_err()
+                .to_string()
+                .contains("[[input.midi]]")
+        );
+    }
+
+    #[test]
     fn rejects_unknown_fields() {
         let err = ShowConfig::from_toml("[engine]\ntick_hz = 60\nbogus = 1\n").unwrap_err();
         assert!(err.to_string().contains("bogus"));
@@ -734,6 +1007,13 @@ mod tests {
 
     #[test]
     fn loopback_rewrites_endpoints() {
+        let disc = ShowConfig::from_toml("[output.artnet_discovery]\n")
+            .unwrap()
+            .into_loopback();
+        let d = disc.output.artnet_discovery.unwrap();
+        assert_eq!(d.poll_target.to_string(), "127.0.0.1:6454");
+        assert_eq!(d.listen.to_string(), "127.0.0.1:6454");
+        assert!(disc.compile().unwrap().artnet_discovery.is_some());
         let cfg = ShowConfig::from_toml(GOOD).unwrap().into_loopback();
         assert_eq!(
             cfg.output.sacn[0].target.unwrap().to_string(),

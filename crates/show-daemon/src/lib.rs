@@ -11,7 +11,12 @@
 //! integration tests, so tests exercise the exact production wiring.
 
 pub mod audio;
+#[cfg(feature = "audio")]
+pub mod audio_kira;
 mod core_thread;
+mod io_artnet;
+mod io_midi;
+mod io_mqtt;
 mod io_osc;
 mod io_serial;
 mod lighting;
@@ -21,6 +26,7 @@ mod web;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -31,8 +37,10 @@ use crossbeam_channel::{Sender, TrySendError};
 use show_core::{ConfigError, ControlEvent, DmxFrame, Engine, ShowConfig, ShowSnapshot, Telemetry};
 use tokio::sync::watch;
 
-use crate::audio::{AudioBackend, NullAudio};
+use crate::audio::{AudioBackend, AudioControl, NullAudio};
 use crate::core_thread::{CoreCommand, CoreThread};
+pub use crate::io_artnet::DiscoveredNode;
+pub use crate::io_midi::MidiInjector;
 use crate::lighting::LightingThread;
 use crate::stats::Stats;
 pub use crate::stats::StatsSnapshot;
@@ -52,6 +60,9 @@ pub struct DaemonOptions {
     pub source: Option<String>,
     /// `--dry-run`: shows posted to the web API are forced onto loopback too.
     pub loopback: bool,
+    /// Directory audio cue `file`s are resolved against (the show file's
+    /// directory). Defaults to the current directory.
+    pub show_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +74,10 @@ pub enum InstallError {
     RequiresRestart,
     #[error("the core thread has stopped")]
     CoreStopped,
+    #[error("audio files missing:\n{}", .0.join("\n"))]
+    AudioFiles(Vec<String>),
+    #[error("audio engine unavailable: {0}")]
+    Audio(String),
 }
 
 /// Why applying show-file text failed.
@@ -98,6 +113,8 @@ pub(crate) struct Installer {
     commands: Sender<CoreCommand>,
     view: watch::Sender<Installed>,
     loopback: bool,
+    audio: AudioControl,
+    show_dir: PathBuf,
 }
 
 impl Installer {
@@ -122,6 +139,15 @@ impl Installer {
         if !s.current.io_compatible_with(&snapshot) {
             return Err(InstallError::RequiresRestart);
         }
+        // Load sounds before the core can trigger them; reject missing files.
+        let cues = audio::resolve_cues(&snapshot, &self.show_dir);
+        let missing = audio::missing_files(&cues);
+        if !missing.is_empty() {
+            return Err(InstallError::AudioFiles(missing));
+        }
+        self.audio
+            .install(cues, AUDIO_LOAD_TIMEOUT)
+            .map_err(InstallError::Audio)?;
         let snapshot = Arc::new(snapshot);
         let generation = s.generation + 1;
         self.commands
@@ -152,6 +178,9 @@ impl Installer {
         Ok(self.install(snapshot, Some(text.to_owned()))?)
     }
 }
+
+/// How long an install waits for the audio thread to load a sound bank.
+const AUDIO_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Daemon;
 
@@ -194,6 +223,14 @@ impl Daemon {
             snapshot: snapshot.clone(),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let show_dir = options
+            .show_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let boot_cues = audio::resolve_cues(&snapshot, &show_dir);
+        let missing = audio::missing_files(&boot_cues);
+        anyhow::ensure!(missing.is_empty(), "{}", missing.join("\n"));
+        let (audio_control, audio_installs) = audio::control();
         let installer = Arc::new(Installer {
             state: Mutex::new(InstallState {
                 current: snapshot.clone(),
@@ -203,6 +240,8 @@ impl Daemon {
             commands: cmd_tx,
             view: view_tx,
             loopback: options.loopback,
+            audio: audio_control.clone(),
+            show_dir: show_dir.clone(),
         });
 
         // ---- I/O + management planes (tokio)
@@ -242,7 +281,71 @@ impl Daemon {
                 shutdown_rx.clone(),
             ));
         }
+        for cfg in &snapshot.mqtt {
+            runtime.spawn(io_mqtt::run(
+                cfg.clone(),
+                view_rx.clone(),
+                event_tx.clone(),
+                stats.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+        let mut midi_injectors = Vec::with_capacity(snapshot.midi.len());
+        #[cfg_attr(not(feature = "midi"), allow(unused_mut))] // only pushed with the feature
+        let mut midi_threads = Vec::new();
+        for cfg in &snapshot.midi {
+            let (injector, rx) = io_midi::channel(stats.clone());
+            runtime.spawn(io_midi::run(
+                rx,
+                view_rx.clone(),
+                event_tx.clone(),
+                stats.clone(),
+                shutdown_rx.clone(),
+            ));
+            #[cfg(feature = "midi")]
+            midi_threads.push(io_midi::hardware::spawn(
+                cfg.port.clone(),
+                injector.clone(),
+                running.clone(),
+                stats.clone(),
+            )?);
+            #[cfg(not(feature = "midi"))]
+            tracing::warn!(
+                "MIDI port `{}` not opened: built without `--features midi` \
+                 (virtual MIDI input still works)",
+                cfg.port
+            );
+            midi_injectors.push(injector);
+        }
         drop((view_rx, event_tx));
+
+        // ---- Art-Net discovery (I/O plane → pacer via triple buffer)
+        let (artnet_nodes_tx, artnet_nodes_rx) = watch::channel(Arc::new(Vec::new()));
+        let discovered_routes = match snapshot.artnet_discovery {
+            Some(cfg) => {
+                let sock = std::net::UdpSocket::bind(cfg.listen)
+                    .with_context(|| format!("binding Art-Net discovery on {}", cfg.listen))?;
+                sock.set_broadcast(true)?;
+                sock.set_nonblocking(true)?;
+                let local = sock.local_addr()?;
+                let (routes_in, routes_out) =
+                    triple_buffer::triple_buffer(&io_artnet::Routes::default());
+                runtime.spawn(
+                    io_artnet::Discovery {
+                        cfg,
+                        socket: tokio::net::UdpSocket::from_std(sock)?,
+                        routes: routes_in,
+                        nodes: artnet_nodes_tx,
+                        stats: stats.clone(),
+                        shutdown: shutdown_rx.clone(),
+                    }
+                    .run(),
+                );
+                tracing::info!("Art-Net discovery on {local}, polling {}", cfg.poll_target);
+                Some(routes_out)
+            }
+            None => None,
+        };
 
         let web_addr = if snapshot.web.enabled {
             let listener = std::net::TcpListener::bind(snapshot.web.bind)
@@ -253,7 +356,7 @@ impl Daemon {
             web::spawn(
                 &runtime,
                 listener,
-                web::WebState::new(installer.clone(), stats.clone(), epoch),
+                web::WebState::new(installer.clone(), stats.clone(), epoch, artnet_nodes_rx),
                 tel_out,
                 snapshot.web.telemetry_hz,
                 shutdown_rx.clone(),
@@ -266,11 +369,26 @@ impl Daemon {
         drop(shutdown_rx);
 
         // ---- outputs + core
-        let lighting =
-            LightingThread::new(&snapshot, frames_out, stats.clone(), running.clone(), epoch)
-                .context("opening lighting output sockets")?
-                .spawn()?;
-        let audio = audio::spawn(audio_backend, audio_rx, running.clone(), stats.clone())?;
+        let lighting = LightingThread::new(
+            &snapshot,
+            frames_out,
+            discovered_routes,
+            stats.clone(),
+            running.clone(),
+            epoch,
+        )
+        .context("opening lighting output sockets")?
+        .spawn()?;
+        let audio = audio::spawn(
+            audio_backend,
+            audio_rx,
+            audio_installs,
+            running.clone(),
+            stats.clone(),
+        )?;
+        audio_control
+            .install(boot_cues, AUDIO_LOAD_TIMEOUT)
+            .map_err(|e| anyhow::anyhow!("loading audio cues: {e}"))?;
         let telemetry_every = (snapshot.tick_hz / snapshot.web.telemetry_hz).max(1);
         let core = CoreThread {
             engine,
@@ -293,7 +411,11 @@ impl Daemon {
             web_addr,
             stats,
             running,
-            threads: vec![core, lighting, audio],
+            threads: [core, lighting, audio]
+                .into_iter()
+                .chain(midi_threads)
+                .collect(),
+            midi_injectors,
             installer,
             shutdown: shutdown_tx,
         })
@@ -310,12 +432,19 @@ pub struct DaemonHandle {
     threads: Vec<JoinHandle<()>>,
     installer: Arc<Installer>,
     shutdown: watch::Sender<bool>,
+    midi_injectors: Vec<MidiInjector>,
 }
 
 impl DaemonHandle {
     /// Actual bound OSC address (useful when the show binds port 0).
     pub fn osc_addr(&self) -> Option<SocketAddr> {
         self.osc_addr
+    }
+
+    /// Virtual feed for the `index`-th `[[input.midi]]`: raw bytes take the
+    /// same parse path as hardware (used by tests and software bridges).
+    pub fn midi_input(&self, index: usize) -> Option<MidiInjector> {
+        self.midi_injectors.get(index).cloned()
     }
 
     /// Actual bound web control plane address, if enabled.

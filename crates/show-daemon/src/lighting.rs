@@ -12,8 +12,9 @@ use std::time::Instant;
 use show_core::config::ShowSnapshot;
 use show_core::protocol::artnet::ArtDmxEncoder;
 use show_core::protocol::sacn::{self, SacnEncoder};
-use show_core::{DmxFrame, Pacer};
+use show_core::{DmxFrame, Pacer, Universe};
 
+use crate::io_artnet::Routes;
 use crate::stats::{self, Stats};
 
 struct SacnTarget {
@@ -24,6 +25,8 @@ struct SacnTarget {
 pub(crate) struct LightingThread {
     frames: triple_buffer::Output<DmxFrame>,
     artnet: Vec<SocketAddr>,
+    /// Unicast routes from Art-Net discovery (sorted by universe), if enabled.
+    discovered: Option<triple_buffer::Output<Routes>>,
     sacn: Vec<SacnTarget>,
     v4: UdpSocket,
     v6: Option<UdpSocket>,
@@ -37,6 +40,7 @@ impl LightingThread {
     pub fn new(
         snapshot: &ShowSnapshot,
         frames: triple_buffer::Output<DmxFrame>,
+        discovered: Option<triple_buffer::Output<Routes>>,
         stats: Arc<Stats>,
         running: Arc<AtomicBool>,
         epoch: Instant,
@@ -56,6 +60,7 @@ impl LightingThread {
         Ok(Self {
             frames,
             artnet: snapshot.artnet.iter().map(|a| a.target).collect(),
+            discovered,
             sacn: snapshot
                 .sacn
                 .iter()
@@ -98,12 +103,31 @@ impl LightingThread {
             sequence = if sequence == u8::MAX { 1 } else { sequence + 1 };
 
             let frame = self.frames.read();
+            let routes: &[(Universe, SocketAddr)] = match &mut self.discovered {
+                Some(d) => &d.read().targets,
+                None => &[],
+            };
             let (mut sent, mut failed) = (0u64, 0u64);
             for u in &frame.universes {
-                if !self.artnet.is_empty()
+                if (!self.artnet.is_empty() || !routes.is_empty())
                     && let Some(pkt) = artnet.encode(u.universe, sequence, &u.data)
                 {
                     for &target in &self.artnet {
+                        tally(
+                            send(&self.v4, self.v6.as_ref(), pkt, target),
+                            &mut sent,
+                            &mut failed,
+                        );
+                    }
+                    // Discovered nodes get only the universes they announced.
+                    let first = routes.partition_point(|(r, _)| *r < u.universe);
+                    for &(r, target) in &routes[first..] {
+                        if r != u.universe {
+                            break;
+                        }
+                        if self.artnet.contains(&target) {
+                            continue; // already sent as a static target
+                        }
                         tally(
                             send(&self.v4, self.v6.as_ref(), pkt, target),
                             &mut sent,

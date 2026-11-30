@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use show_core::{ShowConfig, ShowSnapshot};
-use show_daemon::{Daemon, DaemonOptions, audio::NullAudio};
+use show_daemon::audio::{AudioBackend, NullAudio};
+use show_daemon::{Daemon, DaemonOptions};
 use tracing_subscriber::EnvFilter;
 
 /// Headless, local-first live show controller.
@@ -26,6 +27,9 @@ enum Command {
         /// unicast to 127.0.0.1:5568). Safe for laptops and CI.
         #[arg(long)]
         dry_run: bool,
+        /// Never open an audio device (cues are evaluated but silent).
+        #[arg(long)]
+        no_audio: bool,
         /// Seconds between telemetry log lines (0 disables).
         #[arg(long, default_value_t = 5)]
         stats_every: u64,
@@ -82,6 +86,30 @@ fn summarize(s: &ShowSnapshot) {
     println!("nodes:     {}, routes: {}", s.nodes.len(), s.routes.len());
 }
 
+/// Pick the audio backend: kira when built with `--features audio` and a
+/// device opens, otherwise silence (with a warning if the show has cues).
+fn audio_backend(snap: &ShowSnapshot, no_audio: bool) -> Box<dyn AudioBackend> {
+    if no_audio || snap.audio_cues.is_empty() {
+        return Box::new(NullAudio);
+    }
+    #[cfg(feature = "audio")]
+    match show_daemon::audio_kira::KiraAudio::new() {
+        Ok(kira) => Box::new(kira),
+        Err(e) => {
+            tracing::warn!("no audio output device ({e}); audio cues will be silent");
+            Box::new(NullAudio)
+        }
+    }
+    #[cfg(not(feature = "audio"))]
+    {
+        tracing::warn!(
+            "{} audio cue(s) but built without `--features audio`; cues will be silent",
+            snap.audio_cues.len()
+        );
+        Box::new(NullAudio)
+    }
+}
+
 /// Ctrl-C everywhere, plus SIGTERM on Unix (how systemd stops services).
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
@@ -112,6 +140,7 @@ fn main() -> anyhow::Result<()> {
         Command::Run {
             show,
             dry_run,
+            no_audio,
             stats_every,
         } => {
             let (snap, source) = load(&show, dry_run)?;
@@ -122,9 +151,11 @@ fn main() -> anyhow::Result<()> {
             let options = DaemonOptions {
                 source: Some(source),
                 loopback: dry_run,
+                show_dir: show.parent().map(|p| p.to_path_buf()),
                 ..Default::default()
             };
-            let daemon = Daemon::start_with(snap, options, Box::new(NullAudio))?;
+            let backend = audio_backend(&snap, no_audio);
+            let daemon = Daemon::start_with(snap, options, backend)?;
             daemon.block_on(async {
                 let mut tick = tokio::time::interval(Duration::from_secs(stats_every.max(1)));
                 tick.tick().await;

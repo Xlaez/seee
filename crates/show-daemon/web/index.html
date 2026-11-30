@@ -71,6 +71,16 @@
   .result.ok { color: var(--ok); }
   .result.err { color: var(--bad); }
   .result ul { margin: 6px 0 0; padding-left: 18px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
+  .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; font: 12px var(--mono); }
+  .chip .dot.on { background: var(--ok); }
+  .chip .g { width: 48px; height: 6px; background: var(--bar-bg); border-radius: 3px; overflow: hidden; }
+  .chip .g > i { display: block; height: 100%; background: var(--bar); }
+  table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .scroll { overflow-x: auto; }
   @media (max-width: 600px) { header, main { padding: 12px 16px; } .stats { margin-left: 0; } }
 </style>
 </head>
@@ -87,6 +97,19 @@
     <h2>Sensors</h2>
     <div class="grid" id="nodes"><div class="empty">No telemetry yet.</div></div>
   </section>
+  <div class="two">
+    <section>
+      <h2>Audio cues</h2>
+      <div class="chips" id="cues"><span class="empty">No audio cues in this show.</span></div>
+    </section>
+    <section>
+      <h2>Art-Net nodes</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Node</th><th>Address</th><th>Universes</th><th>Seen</th></tr></thead>
+        <tbody id="artnet"><tr><td colspan="4" class="empty">Discovery off or no nodes found.</td></tr></tbody>
+      </table></div>
+    </section>
+  </div>
   <section>
     <h2>DMX monitor</h2>
     <div class="tabs" id="tabs"></div>
@@ -137,6 +160,8 @@ function render(t) {
     const span = el("span"); span.append(k + " "); span.append(el("b", null, v)); $("stats").append(span);
   }
   renderNodes(t.nodes);
+  renderCues(t.cues || []);
+  renderArtnet(t.artnet_nodes || []);
   renderTabs(t.universes);
   dirty = true;
 }
@@ -164,6 +189,31 @@ function renderNodes(nodes) {
     c.age.textContent = n.since_last_ms == null ? "never seen" : fmtAge(n.since_last_ms);
   }
 }
+function renderCues(cues) {
+  const box = $("cues");
+  if (!cues.length) { box.replaceChildren(el("span", "empty", "No audio cues in this show.")); return; }
+  box.replaceChildren(...cues.map((c) => {
+    const chip = el("span", "chip"); chip.title = `${c.id}: ${c.playing ? "playing" : "idle"}, gain ${c.gain.toFixed(2)}`;
+    const g = el("span", "g"), fill = el("i"); fill.style.width = (c.playing ? c.gain * 100 : 0).toFixed(0) + "%"; g.append(fill);
+    chip.append(el("span", "dot" + (c.playing ? " on" : "")), c.id, g);
+    return chip;
+  }));
+}
+
+function renderArtnet(nodes) {
+  const body = $("artnet");
+  if (!nodes.length) {
+    const td = el("td", "empty", "Discovery off or no nodes found."); td.colSpan = 4;
+    const tr = el("tr"); tr.append(td); body.replaceChildren(tr); return;
+  }
+  body.replaceChildren(...nodes.map((n) => {
+    const tr = el("tr"); tr.title = n.long_name;
+    tr.append(el("td", null, n.short_name || "—"), el("td", null, `${n.ip}:${n.port}${n.bind_index ? ` #${n.bind_index}` : ""}`),
+              el("td", null, n.universes.map((u) => "U" + u).join(" ") || "—"), el("td", null, fmtAge(n.last_seen_ms)));
+    return tr;
+  }));
+}
+
 const fmtAge = (ms) => ms < 1000 ? `${ms} ms ago` : `${(ms / 1000).toFixed(1)} s ago`;
 
 function renderTabs(universes) {

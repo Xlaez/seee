@@ -3,8 +3,9 @@
 Guide for humans and coding agents. Read this before changing code.
 
 `showrunner` is a local-first, headless live show controller: a single Rust
-binary that turns sensor input (OSC today; serial/MIDI/MQTT next) into
-lighting (Art-Net 4, sACN/E1.31), audio, and later GPU output. It is
+binary that turns sensor input (OSC, serial, MQTT, MIDI) into lighting
+(Art-Net 4 with discovery, sACN/E1.31), audio cues (kira), and later GPU
+output. It is
 controlled from a browser on the LAN. There are no license gates, output caps
 or universe limits.
 
@@ -31,15 +32,14 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
  I/O plane (tokio)            Deterministic core (dedicated OS thread)
    OSC (rosc) ──────────────▶   fixed timestep (tick_hz, default 60 Hz)
    serial (tokio-serial)        EMA smoothing, heartbeat watchdog,
-   MIDI/MQTT [next]
-   bounded crossbeam,           failover crossfade, route → DmxFrame
-   try_send (drop + count)            │ triple buffer (lock-free, latest-wins)
-                                      ▼
-                              Real-time output plane
-                                Lighting pacer thread (std UDP, ≤ 44 Hz)
-                                  Art-Net 4 unicast / sACN multicast|unicast
-                                Audio engine (AudioBackend trait, fed by rtrb)
-                                  NullAudio in M0; kira/cpal later
+   MQTT (rumqttc)               failover crossfade, route → DmxFrame,
+   MIDI (midir / virtual)       audio cue state machine → AudioCommand
+   bounded crossbeam,                 │ triple buffer (DMX)   │ rtrb (audio)
+   try_send (drop + count)            ▼                       ▼
+   Art-Net discovery ──triple buffer (routes)──▶ Lighting pacer (std UDP, ≤ 44 Hz)
+     (ArtPoll / ArtPollReply)          Art-Net static + discovered unicast,
+                                       sACN multicast|unicast
+                                     Audio pump → AudioBackend (kira | Null | Recording)
 ```
 
 | Plane | Runs on | Talks to the next plane via | May allocate / block? |
@@ -47,8 +47,9 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
 | Browser control | tokio | `Installer` → `CoreCommand::Install` (crossbeam); reads telemetry `triple_buffer` | yes (never blocks the core) |
 | I/O | tokio | `ControlEvent` over **bounded** `crossbeam-channel` (`try_send`) | yes (never blocks the core) |
 | Deterministic core | own `std::thread` | `triple_buffer` (DMX), `rtrb` (audio) | **no** in steady-state ticks |
-| Lighting pacer | own `std::thread` | UDP sockets | **no** |
-| Audio callback | OS audio thread | — | **no** |
+| Lighting pacer | own `std::thread` | UDP sockets; reads discovery routes `triple_buffer` | **no** |
+| Audio pump | own `std::thread` | drains `rtrb`; bank installs via crossbeam + ack | yes (non-RT bridge; may decode at install) |
+| Audio callback | OS audio thread (kira) | — | **no** (kira's renderer) |
 
 ## Non-negotiable invariants
 
@@ -121,13 +122,48 @@ protocol *logic* (packet layouts, parsing, smoothing math) goes in
   no events flow, so the ordinary watchdog fails the affected nodes over;
   there is no special-case path. Line framing (`show_core::protocol::serial`)
   uses a fixed buffer.
-- **Outputs:** every Art-Net/sACN output sends every universe that a route
-  references, continuously at `lighting_hz`, with full 512-slot packets.
-  sACN with no `target` sends multicast to `239.255.hi.lo:5568`.
+- **MQTT:** each `[[input.mqtt]]` broker gets one rumqttc client (MQTT
+  3.1.1, QoS 0, no TLS). It subscribes to every `protocol = "mqtt"` node's
+  exact topic (`address`; wildcards are rejected) and re-subscribes on every
+  CONNACK. Payloads are numeric text. A lost broker is retried with
+  200 ms → 5 s backoff while the watchdog fails nodes over. Default client
+  ids are `showrunner-<pid>-<n>`.
+- **MIDI:** nodes use `address = "cc:<ch>:<num>"` or `"note:<ch>:<num>"`,
+  with channels 1-16. `0..=127` maps to `0.0..=1.0`, and Note Off (or Note
+  On with velocity 0) maps to `0.0`. The byte parser
+  (`show_core::protocol::midi`) handles running status, real-time bytes
+  anywhere, SysEx and system common; orphan or truncated bytes are counted.
+  Hardware ports need `--features midi` (a watcher reopens or rescans every
+  2 s). `DaemonHandle::midi_input(i)` injects raw bytes on the same path,
+  for tests and bridges.
+- **Audio cues** (`[[audio_cue]]`): `file` is resolved relative to the show
+  file; `trigger = always | rising | while_above` with `threshold` and
+  `hysteresis`; `fade_in_ms`/`fade_out_ms`; `loop`; and `gain = [lo, hi]`,
+  mapped from the node value. A cue with `failover_gain` attenuates to it
+  over the node's `fade_ms` while the node is not live (waiting counts). The
+  core evaluates cues each tick and pushes `Copy` commands into `rtrb`
+  (when the ring is full, commands are dropped and counted). Sound banks are
+  loaded and acknowledged by the audio pump *before* the snapshot reaches the
+  core. Missing files fail startup or hot-swap (`400 kind: "audio"`).
+  `CueKey` is a hash of the id, so voices survive hot-swaps. Real output
+  needs `--features audio`; otherwise cues are silent and a warning is
+  logged.
+- **Outputs:** every static `[[output.artnet]]` and sACN output sends every
+  universe that a route references, continuously at `lighting_hz`, with full
+  512-slot packets. sACN with no `target` sends multicast to
+  `239.255.hi.lo:5568`.
+- **Art-Net discovery** (`[output.artnet_discovery]`): sends ArtPoll every
+  `interval_ms` from `listen` (default `0.0.0.0:6454`) to `poll_target`
+  (default `255.255.255.255:6454`). Each discovered node gets unicast ArtDmx
+  for exactly the universes it announces (output ports → Port-Address + 1).
+  Nodes are dropped after `node_timeout_ms` of silence. A loopback `listen`
+  (e.g. under `--dry-run`) ignores off-box nodes. The reply's `Port` field is
+  honoured when non-zero, which lets mock nodes live on ephemeral ports.
 - **`--dry-run`** rewrites every endpoint to `127.0.0.1`, including the web
   bind and any show posted to `/api/show`. sACN multicast becomes unicast
   `127.0.0.1:5568`.
-- **Web control plane** (`[web]`, default `127.0.0.1:8080`, no auth yet):
+- **Web control plane** (`[web]`, default `127.0.0.1:8080`, no auth yet),
+  whose telemetry also lists audio cues and discovered Art-Net nodes:
   - `GET /` serves the embedded single-file dashboard
     (`crates/show-daemon/web/index.html`). It uses no build step and makes no
     external requests.
@@ -154,6 +190,8 @@ cargo test -p show-core                    # pure logic only (fast)
 cargo test -p show-daemon --test loopback  # UDP loopback harness
 cargo test -p show-daemon --test serial_socat  # virtual serial (needs `socat`; skips otherwise)
 cargo test -p show-daemon --test web       # HTTP / WebSocket control plane
+cargo test --workspace --features audio,midi   # also kira decode + midir paths (Linux: libasound2-dev)
+cargo clippy --workspace --all-targets --features audio,midi -- -D warnings
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -173,8 +211,12 @@ echo "sonar:0.6" > /tmp/sensor
 python3 -c "from pythonosc.udp_client import SimpleUDPClient as C; C('127.0.0.1', 9000).send_message('/sensor/ultrasonic_1', 0.8)"
 ```
 
-Before every commit, run `cargo fmt`, `cargo clippy -D warnings` and
-`cargo test --workspace`. All three must pass.
+Before every commit, run `cargo fmt`, `cargo clippy -D warnings` (with and
+without `--features audio,midi`) and `cargo test --workspace`. All must pass.
+
+Optional Cargo features (off by default so headless CI builds anywhere):
+`audio` (kira/cpal output) and `midi` (midir hardware input). On Linux both
+need `libasound2-dev`. macOS and Windows need nothing extra.
 
 ## Commit style
 
@@ -189,11 +231,10 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 - Keep each commit buildable with green tests. Make one logical change per
   commit.
 
-## Roadmap pointers (not in Milestone 0)
+## Roadmap pointers
 
-MIDI (`midir`) and MQTT (`rumqttc`) ingestion;
-ArtPoll discovery; sACN sync, change-detection and keep-alive modes; noise
-(out-of-bounds) failover; the kira audio backend; web UI authentication; OS real-time thread priority
-on Linux and Windows (macOS RT threads already use the Mach
+sACN sync, plus change-detection and keep-alive modes as a per-output option
+(44 Hz continuous stays the default); noise (out-of-bounds) failover; web UI
+authentication; MQTT TLS; OS real-time thread priority on Linux and Windows (macOS RT threads already use the Mach
 time-constraint policy; see `show-daemon/src/rt_priority.rs`); Phase 2 wgpu
 compositor and pixel sampling.
