@@ -1,7 +1,9 @@
 //! Lighting pacer: a dedicated OS thread that reads the latest core frame
 //! and emits Art-Net / sACN with a hard `<= lighting_hz` (max 44 Hz) cap.
 //! Blocking std UDP sockets, fixed-size packet buffers, no allocation, no
-//! logging in the loop (failures are counted in `Stats`).
+//! logging in the loop (failures are counted in `Stats`, and the raw errno of
+//! the latest one is left in `Stats::last_send_errno` for `send_errors.rs`
+//! to log from a non-real-time task).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use show_core::protocol::sacn::{self, SacnEncoder};
 use show_core::{DmxFrame, Pacer, Universe};
 
 use crate::io_artnet::Routes;
-use crate::stats::{self, Stats};
+use crate::stats::{self, NO_OS_ERRNO, Stats};
 
 struct SacnTarget {
     target: Option<SocketAddr>,
@@ -107,17 +109,13 @@ impl LightingThread {
                 Some(d) => &d.read().targets,
                 None => &[],
             };
-            let (mut sent, mut failed) = (0u64, 0u64);
+            let mut tally = Tally::default();
             for u in &frame.universes {
                 if (!self.artnet.is_empty() || !routes.is_empty())
                     && let Some(pkt) = artnet.encode(u.universe, sequence, &u.data)
                 {
                     for &target in &self.artnet {
-                        tally(
-                            send(&self.v4, self.v6.as_ref(), pkt, target),
-                            &mut sent,
-                            &mut failed,
-                        );
+                        tally.record(send(&self.v4, self.v6.as_ref(), pkt, target));
                     }
                     // Discovered nodes get only the universes they announced.
                     let first = routes.partition_point(|(r, _)| *r < u.universe);
@@ -128,11 +126,7 @@ impl LightingThread {
                         if self.artnet.contains(&target) {
                             continue; // already sent as a static target
                         }
-                        tally(
-                            send(&self.v4, self.v6.as_ref(), pkt, target),
-                            &mut sent,
-                            &mut failed,
-                        );
+                        tally.record(send(&self.v4, self.v6.as_ref(), pkt, target));
                     }
                 }
                 for s in &mut self.sacn {
@@ -140,36 +134,179 @@ impl LightingThread {
                         let target = s
                             .target
                             .unwrap_or_else(|| SocketAddr::V4(sacn::multicast_addr(u.universe)));
-                        tally(
-                            send(&self.v4, self.v6.as_ref(), pkt, target),
-                            &mut sent,
-                            &mut failed,
-                        );
+                        tally.record(send(&self.v4, self.v6.as_ref(), pkt, target));
                     }
                 }
             }
-            stats::add(&self.stats.packets_sent, sent);
-            stats::add(&self.stats.send_errors, failed);
+            tally.publish(&self.stats);
             stats::add(&self.stats.lighting_frames, 1);
         }
     }
 }
 
-fn send(v4: &UdpSocket, v6: Option<&UdpSocket>, pkt: &[u8], target: SocketAddr) -> bool {
+/// Send one datagram. On failure returns the raw OS errno (or
+/// [`NO_OS_ERRNO`]); `io::Error` for an OS error is a plain integer
+/// internally, so this path does not allocate.
+fn send(v4: &UdpSocket, v6: Option<&UdpSocket>, pkt: &[u8], target: SocketAddr) -> Result<(), i32> {
     let sock = match target {
         SocketAddr::V4(_) => v4,
         SocketAddr::V6(_) => match v6 {
             Some(s) => s,
-            None => return false,
+            None => return Err(NO_OS_ERRNO),
         },
     };
-    sock.send_to(pkt, target).is_ok()
+    match sock.send_to(pkt, target) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.raw_os_error().unwrap_or(NO_OS_ERRNO)),
+    }
 }
 
-fn tally(ok: bool, sent: &mut u64, failed: &mut u64) {
-    if ok {
-        *sent += 1;
-    } else {
-        *failed += 1;
+/// Per-frame send accounting, flushed to [`Stats`] once per frame.
+#[derive(Debug, Default)]
+struct Tally {
+    sent: u64,
+    failed: u64,
+    /// Errno of the last failure in this frame (`0` if none).
+    errno: i32,
+}
+
+impl Tally {
+    fn record(&mut self, result: Result<(), i32>) {
+        match result {
+            Ok(()) => self.sent += 1,
+            Err(code) => {
+                self.failed += 1;
+                self.errno = code;
+            }
+        }
+    }
+
+    fn publish(&self, stats: &Stats) {
+        stats::add(&stats.packets_sent, self.sent);
+        stats::add(&stats.send_errors, self.failed);
+        // Never cleared here: a frame with mixed success and failure (one
+        // output blocked, another fine) would otherwise flap the errno. The
+        // watcher clears it once `send_errors` stops rising.
+        if self.failed > 0 {
+            stats.last_send_errno.store(self.errno, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The failing-send path runs inside the 44 Hz loop, so it is held to the
+    //! same zero-allocation rule as `show-core/tests/zero_alloc.rs`.
+    #![allow(unsafe_code)] // GlobalAlloc impl requires `unsafe`.
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use super::{Tally, send};
+    use crate::stats::{NO_OS_ERRNO, Stats};
+
+    struct Counting;
+
+    // Tracking is per thread and off by default, so the other unit tests in
+    // this binary are unaffected by the global allocator below.
+    thread_local! {
+        static TRACKING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note() {
+        let _ = TRACKING.try_with(|t| {
+            if t.get() {
+                let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            note();
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            note();
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            note();
+            unsafe { System.realloc(p, l, n) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            note();
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    fn count_allocs(f: impl FnOnce()) -> usize {
+        ALLOCS.with(|a| a.set(0));
+        TRACKING.with(|t| t.set(true));
+        f();
+        TRACKING.with(|t| t.set(false));
+        ALLOCS.with(|a| a.get())
+    }
+
+    fn v4_socket() -> (UdpSocket, SocketAddr) {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = sock.local_addr().unwrap();
+        (sock, addr)
+    }
+
+    #[test]
+    fn should_detect_allocations_in_the_counter_itself() {
+        let n = count_allocs(|| drop(std::hint::black_box(vec![1u8; 8])));
+        assert!(n > 0, "counting allocator is not active");
+    }
+
+    #[test]
+    fn should_record_os_errno_for_failed_send_without_allocating() {
+        let (sock, target) = v4_socket();
+        // Larger than any UDP datagram: the kernel rejects it (EMSGSIZE).
+        let oversized = vec![0u8; 70_000];
+        let small = [0u8; 18];
+        let stats = Stats::default();
+        let mut tally = Tally::default();
+
+        let allocs = count_allocs(|| {
+            tally.record(send(&sock, None, &oversized, target));
+            tally.record(send(&sock, None, &small, target));
+            tally.publish(&stats);
+        });
+
+        assert_eq!(allocs, 0, "failing send path allocated");
+        assert_eq!((tally.sent, tally.failed), (1, 1));
+        let errno = stats.last_send_errno.load(Relaxed);
+        assert!(errno > 0, "expected a raw OS errno, got {errno}");
+        assert_eq!(stats.send_errors.load(Relaxed), 1);
+        assert_eq!(stats.packets_sent.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn should_store_sentinel_when_target_family_has_no_socket() {
+        let (sock, _) = v4_socket();
+        let v6_target: SocketAddr = "[::1]:6454".parse().unwrap();
+        let mut tally = Tally::default();
+        let allocs = count_allocs(|| tally.record(send(&sock, None, &[0u8; 18], v6_target)));
+        assert_eq!(allocs, 0);
+        assert_eq!((tally.failed, tally.errno), (1, NO_OS_ERRNO));
+    }
+
+    #[test]
+    fn should_keep_errno_on_a_frame_with_no_failures() {
+        let stats = Stats::default();
+        stats.last_send_errno.store(65, Relaxed);
+        let mut tally = Tally::default();
+        tally.record(Ok(()));
+        tally.publish(&stats);
+        // Only the watcher clears it (after `send_errors` stops rising).
+        assert_eq!(stats.last_send_errno.load(Relaxed), 65);
     }
 }

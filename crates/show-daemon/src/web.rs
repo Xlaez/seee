@@ -119,6 +119,9 @@ struct TelemetryMsg<'a> {
     cues: Vec<CueMsg<'a>>,
     artnet_nodes: Vec<ArtNetNodeMsg>,
     stats: StatsSnapshot,
+    /// Description of `stats.last_send_errno` (`null` when it is `0`).
+    /// `StatsSnapshot` is `Copy`, so the string lives here instead.
+    last_send_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -178,6 +181,7 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
         return None;
     }
     let snap = &installed.snapshot;
+    let stats = state.stats.snapshot();
     let msg = TelemetryMsg {
         kind: "telemetry",
         show: &snap.name,
@@ -233,7 +237,9 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
                 channels: &u.data,
             })
             .collect(),
-        stats: state.stats.snapshot(),
+        last_send_error: (stats.last_send_errno != 0)
+            .then(|| crate::send_errors::describe(stats.last_send_errno)),
+        stats,
     };
     serde_json::to_string(&msg).ok()
 }

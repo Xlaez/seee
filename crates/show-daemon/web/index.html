@@ -70,6 +70,7 @@
   .result { margin-top: 10px; font-size: 13px; }
   .result.ok { color: var(--ok); }
   .result.err { color: var(--bad); }
+  #stats .err { color: var(--bad); }
   .result ul { margin: 6px 0 0; padding-left: 18px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
   .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -158,6 +159,10 @@ function render(t) {
   for (const [k, v] of [["frames", s.lighting_frames], ["events", s.events_sent], ["dropped", s.events_dropped],
                         ["failovers", s.failovers], ["serial bad", s.serial_malformed], ["send err", s.send_errors]]) {
     const span = el("span"); span.append(k + " "); span.append(el("b", null, v)); $("stats").append(span);
+  }
+  if (t.last_send_error) {
+    const span = el("span", "err", "send: " + t.last_send_error + " (errno " + s.last_send_errno + ")");
+    $("stats").append(span);
   }
   renderNodes(t.nodes);
   renderCues(t.cues || []);

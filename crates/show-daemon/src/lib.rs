@@ -21,6 +21,7 @@ mod io_osc;
 mod io_serial;
 mod lighting;
 mod rt_priority;
+mod send_errors;
 pub mod stats;
 mod web;
 
@@ -366,6 +367,8 @@ impl Daemon {
         } else {
             None
         };
+        // Lighting send failures: logged from here, never from the RT thread.
+        runtime.spawn(send_errors::run(stats.clone(), shutdown_rx.clone()));
         drop(shutdown_rx);
 
         // ---- outputs + core
