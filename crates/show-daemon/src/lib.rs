@@ -42,6 +42,8 @@ use crate::audio::{AudioBackend, AudioControl, NullAudio};
 use crate::core_thread::{CoreCommand, CoreThread};
 pub use crate::io_artnet::DiscoveredNode;
 pub use crate::io_midi::MidiInjector;
+#[cfg(feature = "midi")]
+pub use crate::io_midi::list_ports as list_midi_ports;
 use crate::lighting::LightingThread;
 use crate::stats::Stats;
 pub use crate::stats::StatsSnapshot;
