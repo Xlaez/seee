@@ -15,9 +15,12 @@ path = "src/main.rs"
 default = []
 # Real audio output via kira/cpal (needs ALSA headers on Linux: libasound2-dev).
 audio = ["dep:kira"]
+# Hardware MIDI input via midir (needs ALSA headers on Linux: libasound2-dev).
+midi = ["dep:midir"]
 
 [dependencies]
 kira = { workspace = true, optional = true }
+midir = { workspace = true, optional = true }
 show-core.workspace = true
 anyhow.workspace = true
 axum.workspace = true

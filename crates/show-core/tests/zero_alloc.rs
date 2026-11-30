@@ -181,6 +181,28 @@ fn art_net_discovery_wire_path_does_not_allocate() {
 }
 
 #[test]
+fn midi_parser_does_not_allocate() {
+    use show_core::protocol::midi::MidiParser;
+    let stream: &[u8] = &[
+        0xF8, 0xB0, 74, 127, 74, 64, 0xF0, 1, 2, 0xF7, 0x99, 36, 100, 36, 0, 5,
+    ];
+    let mut p = MidiParser::new();
+    let n = count_allocs(|| {
+        let mut msgs = 0;
+        for _ in 0..200 {
+            for &b in stream {
+                if let Some(m) = p.push(b) {
+                    msgs += 1;
+                    let _ = m.to_sensor();
+                }
+            }
+        }
+        assert!(msgs > 0);
+    });
+    assert_eq!(n, 0, "MIDI parser performed {n} heap (de)allocations");
+}
+
+#[test]
 fn counter_detects_allocations() {
     // Guards against the main test passing vacuously.
     assert!(count_allocs(|| drop(std::hint::black_box(vec![1u8; 64]))) >= 2);

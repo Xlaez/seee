@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{AudioCueConfig, AudioCueSpec, compile_cues};
 use crate::dmx::{SLOTS, Universe};
 use crate::event::NodeIdx;
+use crate::protocol::midi::MidiKey;
 use crate::protocol::sacn;
 
 /// Hard ceiling for lighting refresh: DMX512-A's maximum full-universe rate.
@@ -101,6 +102,9 @@ pub struct InputConfig {
     /// MQTT brokers; `protocol = "mqtt"` nodes subscribe to their `address` topic.
     #[serde(default)]
     pub mqtt: Vec<MqttInputConfig>,
+    /// MIDI inputs; `protocol = "midi"` nodes map CC / notes via `address`.
+    #[serde(default)]
+    pub midi: Vec<MidiInputConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +126,14 @@ pub struct MqttInputConfig {
     pub client_id: Option<String>,
     #[serde(default = "default_keep_alive")]
     pub keep_alive_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MidiInputConfig {
+    /// Case-insensitive substring of the hardware port name to open
+    /// (requires `--features midi`; re-scanned while missing).
+    pub port: String,
 }
 
 fn default_mqtt_port() -> u16 {
@@ -347,6 +359,9 @@ pub struct ShowSnapshot {
     pub mqtt: Vec<MqttInputConfig>,
     /// MQTT topic → node, for the I/O plane.
     pub mqtt_topics: HashMap<String, NodeIdx>,
+    pub midi: Vec<MidiInputConfig>,
+    /// MIDI CC / note → node, for the I/O plane.
+    pub midi_map: HashMap<MidiKey, NodeIdx>,
     pub web: WebConfig,
     pub audio_cues: Vec<AudioCueSpec>,
 }
@@ -403,6 +418,7 @@ impl ShowSnapshot {
             && self.osc == other.osc
             && self.serial == other.serial
             && self.mqtt == other.mqtt
+            && self.midi == other.midi
             && self.web == other.web
             && self.artnet_discovery == other.artnet_discovery
             && self.artnet == other.artnet
@@ -471,6 +487,7 @@ impl ShowConfig {
         let mut osc_addresses = HashMap::new();
         let mut serial_addresses = HashMap::new();
         let mut mqtt_topics = HashMap::new();
+        let mut midi_map = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
         if self.nodes.len() > usize::from(u16::MAX) {
             errs.push("too many nodes".into());
@@ -524,12 +541,29 @@ impl ShowConfig {
                         None => errs.push(format!("{at}: protocol `mqtt` requires `address` (the topic)")),
                     }
                     if self.input.mqtt.is_empty() {
-                        errs.push(format!("{at}: protocol `mqtt` requires at least one [[input.mqtt]]"));
+                        errs.push(format!(
+                            "{at}: protocol `mqtt` requires at least one [[input.mqtt]]"
+                        ));
                     }
                 }
-                p => errs.push(format!(
-                    "{at}: protocol `{p}` is not implemented yet (supported: `osc`, `serial`, `mqtt`)"
-                )),
+                Protocol::Midi => {
+                    match n.address.as_deref().map(MidiKey::parse) {
+                        Some(Ok(key)) => {
+                            if midi_map.insert(key, idx).is_some() {
+                                errs.push(format!("{at}: MIDI `{key}` is used by another node"));
+                            }
+                        }
+                        Some(Err(e)) => errs.push(format!("{at}: {e}")),
+                        None => errs.push(format!(
+                            "{at}: protocol `midi` requires `address` (e.g. \"cc:1:74\" or \"note:10:36\")"
+                        )),
+                    }
+                    if self.input.midi.is_empty() {
+                        errs.push(format!(
+                            "{at}: protocol `midi` requires at least one [[input.midi]]"
+                        ));
+                    }
+                }
             }
             if n.ttl_ms == 0 {
                 errs.push(format!("{at}: ttl_ms must be > 0"));
@@ -704,6 +738,8 @@ impl ShowConfig {
             serial_addresses,
             mqtt: self.input.mqtt.clone(),
             mqtt_topics,
+            midi: self.input.midi.clone(),
+            midi_map,
             web: self.web,
             audio_cues,
         })
@@ -796,7 +832,7 @@ mod tests {
             "smoothing",
             "fallback",
             "duplicate node id",
-            "not implemented yet",
+            "protocol `midi` requires",
             "unknown node `ghost`",
             "1-indexed",
             "first <= last",
@@ -907,6 +943,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("at least one [[input.mqtt]]"), "{err}");
+    }
+
+    #[test]
+    fn midi_nodes_map_cc_and_notes() {
+        let ok = r#"
+            [[input.midi]]
+            port = "nanoKONTROL"
+            [[node]]
+            id = "fader"
+            protocol = "midi"
+            address = "cc:1:74"
+            ttl_ms = 60000
+            [[node]]
+            id = "pad"
+            protocol = "midi"
+            address = "note:10:36"
+            ttl_ms = 60000
+        "#;
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!(
+            s.midi_map[&MidiKey::Cc {
+                channel: 0,
+                controller: 74
+            }],
+            NodeIdx(0)
+        );
+        assert_eq!(
+            s.midi_map[&MidiKey::Note {
+                channel: 9,
+                note: 36
+            }],
+            NodeIdx(1)
+        );
+        let dup = ok.replace("note:10:36", "cc:1:74");
+        assert!(
+            ShowConfig::parse_and_compile(&dup)
+                .unwrap_err()
+                .to_string()
+                .contains("used by another node")
+        );
+        let bad = ok.replace("note:10:36", "note:17:36");
+        assert!(
+            ShowConfig::parse_and_compile(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("1..=16")
+        );
+        let no_input = ok.replace("[[input.midi]]\n            port = \"nanoKONTROL\"", "");
+        assert!(
+            ShowConfig::parse_and_compile(&no_input)
+                .unwrap_err()
+                .to_string()
+                .contains("[[input.midi]]")
+        );
     }
 
     #[test]

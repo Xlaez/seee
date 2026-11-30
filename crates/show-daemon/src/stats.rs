@@ -47,6 +47,18 @@ stats! {
     mqtt_connects,
     /// MQTT broker connections lost after being established.
     mqtt_disconnects,
+    /// Complete MIDI messages parsed (any kind).
+    midi_messages,
+    /// Orphan / truncated MIDI bytes skipped by the parser.
+    midi_malformed,
+    /// MIDI CC / notes no node maps.
+    midi_unmapped,
+    /// MIDI chunks dropped because the parse queue was full.
+    midi_dropped,
+    /// Hardware MIDI port connections (initial + reconnects).
+    midi_connects,
+    /// Hardware MIDI ports that disappeared after connecting.
+    midi_disconnects,
     /// Events handed to the core.
     events_sent,
     /// Events dropped because the core's bounded channel was full.

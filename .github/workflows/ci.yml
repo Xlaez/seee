@@ -47,7 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu
 
-  # Optional hardware features (audio: kira/cpal). Linux needs ALSA headers;
+  # Optional hardware features (audio: kira/cpal, midi: midir). Linux needs ALSA headers;
   # tests use headless sinks, so no sound card is required.
   features:
     strategy:
@@ -64,9 +64,9 @@ jobs:
       - name: Install ALSA headers
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-      - run: cargo check --workspace --all-targets --features audio
+      - run: cargo check --workspace --all-targets --features audio,midi
       - name: Clippy and tests with features
         if: runner.os == 'Linux'
         run: |
-          cargo clippy --workspace --all-targets --features audio -- -D warnings
-          cargo test --workspace --features audio
+          cargo clippy --workspace --all-targets --features audio,midi -- -D warnings
+          cargo test --workspace --features audio,midi

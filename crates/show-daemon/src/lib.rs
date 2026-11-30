@@ -15,6 +15,7 @@ pub mod audio;
 pub mod audio_kira;
 mod core_thread;
 mod io_artnet;
+mod io_midi;
 mod io_mqtt;
 mod io_osc;
 mod io_serial;
@@ -39,6 +40,7 @@ use tokio::sync::watch;
 use crate::audio::{AudioBackend, AudioControl, NullAudio};
 use crate::core_thread::{CoreCommand, CoreThread};
 pub use crate::io_artnet::DiscoveredNode;
+pub use crate::io_midi::MidiInjector;
 use crate::lighting::LightingThread;
 use crate::stats::Stats;
 pub use crate::stats::StatsSnapshot;
@@ -288,6 +290,33 @@ impl Daemon {
                 shutdown_rx.clone(),
             ));
         }
+        let mut midi_injectors = Vec::with_capacity(snapshot.midi.len());
+        #[cfg_attr(not(feature = "midi"), allow(unused_mut))] // only pushed with the feature
+        let mut midi_threads = Vec::new();
+        for cfg in &snapshot.midi {
+            let (injector, rx) = io_midi::channel(stats.clone());
+            runtime.spawn(io_midi::run(
+                rx,
+                view_rx.clone(),
+                event_tx.clone(),
+                stats.clone(),
+                shutdown_rx.clone(),
+            ));
+            #[cfg(feature = "midi")]
+            midi_threads.push(io_midi::hardware::spawn(
+                cfg.port.clone(),
+                injector.clone(),
+                running.clone(),
+                stats.clone(),
+            )?);
+            #[cfg(not(feature = "midi"))]
+            tracing::warn!(
+                "MIDI port `{}` not opened: built without `--features midi` \
+                 (virtual MIDI input still works)",
+                cfg.port
+            );
+            midi_injectors.push(injector);
+        }
         drop((view_rx, event_tx));
 
         // ---- Art-Net discovery (I/O plane → pacer via triple buffer)
@@ -382,7 +411,11 @@ impl Daemon {
             web_addr,
             stats,
             running,
-            threads: vec![core, lighting, audio],
+            threads: [core, lighting, audio]
+                .into_iter()
+                .chain(midi_threads)
+                .collect(),
+            midi_injectors,
             installer,
             shutdown: shutdown_tx,
         })
@@ -399,12 +432,19 @@ pub struct DaemonHandle {
     threads: Vec<JoinHandle<()>>,
     installer: Arc<Installer>,
     shutdown: watch::Sender<bool>,
+    midi_injectors: Vec<MidiInjector>,
 }
 
 impl DaemonHandle {
     /// Actual bound OSC address (useful when the show binds port 0).
     pub fn osc_addr(&self) -> Option<SocketAddr> {
         self.osc_addr
+    }
+
+    /// Virtual feed for the `index`-th `[[input.midi]]`: raw bytes take the
+    /// same parse path as hardware (used by tests and software bridges).
+    pub fn midi_input(&self, index: usize) -> Option<MidiInjector> {
+        self.midi_injectors.get(index).cloned()
     }
 
     /// Actual bound web control plane address, if enabled.
