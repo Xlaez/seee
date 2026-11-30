@@ -11,6 +11,9 @@ use common::*;
 use show_core::ShowConfig;
 use show_daemon::Daemon;
 
+/// (label, byte chunks to inject, expected [ch1, ch2] afterwards)
+type Step<'a> = (&'a str, &'a [&'a [u8]], [u8; 2]);
+
 #[test]
 fn raw_midi_bytes_normalize_to_dmx() {
     let art = Capture::bind();
@@ -49,8 +52,7 @@ channels = [2, 2]
     let midi = daemon.midi_input(0).expect("virtual MIDI input");
     assert!(daemon.midi_input(1).is_none());
 
-    // (label, chunks to send, expected [ch1, ch2] afterwards)
-    let steps: [(&str, &[&[u8]], [u8; 2]); 8] = [
+    let steps: [Step; 8] = [
         ("orphan data bytes are skipped", &[&[0x05, 0x06]], [0, 0]),
         ("CC 74 = 127 on channel 1", &[&[0xB0, 74, 127]], [255, 0]),
         ("running status CC 74 = 64", &[&[74, 64]], [129, 0]),
