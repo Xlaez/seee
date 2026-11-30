@@ -17,7 +17,7 @@ tick_hz     = 60   # deterministic core tick; `smoothing` is applied once per ti
 lighting_hz = 44   # hard-capped at 44 (DMX512-A ceiling)
 
 [input.osc]
-bind = "127.0.0.1:9000"
+bind = "0.0.0.0:9000"   # all interfaces (Wi-Fi + loopback) so a phone on the LAN can send OSC
 
 # Browser dashboard: live sensor health, DMX monitor, show-file hot-swap.
 # Loopback by default. There is no authentication yet, so only expose it
@@ -34,18 +34,18 @@ path     = "/dev/ttys000"     # macOS: /dev/cu.usbserial-XXXX, Windows: COM3
 # baud_rate = 115200
 
 [[output.artnet]]
-target = "127.0.0.1:6454"   # unicast to an Art-Net node
+target = "192.168.1.133:6455"   # this Mac's Wi-Fi IP (static unicast); LAN nodes also come from discovery below
 
 # Art-Net 4 discovery: poll the network and unicast ArtDmx to every node
 # for exactly the universes it announces (alongside any static targets).
-# [output.artnet_discovery]
-# poll_target     = "255.255.255.255:6454"   # or a directed broadcast, e.g. 2.255.255.255:6454
-# listen          = "0.0.0.0:6454"
-# interval_ms     = 2500
-# node_timeout_ms = 8000
+[output.artnet_discovery]
+poll_target     = "192.168.1.255:6454"   # directed broadcast for the 192.168.1.0/24 Wi-Fi LAN
+listen          = "0.0.0.0:6454"
+interval_ms     = 2500
+node_timeout_ms = 8000
 
 [[output.sacn]]
-target      = "127.0.0.1:5568"   # remove `target` to use multicast 239.255.<hi>.<lo>:5568
+# no `target`: multicast to 239.255.<hi>.<lo>:5568 on the LAN (add `target` for unicast)
 priority    = 100                # 0..=200
 source_name = "showrunner"
 # cid = "5d0a6f3e-1c2b-4a99-8f00-0123456789ab"   # optional; default is derived from source_name
@@ -77,6 +77,15 @@ ttl_ms    = 300
 smoothing = 0.3
 fallback  = 0.0
 fade_ms   = 1000
+
+[[node]]
+id        = "iphone_touch"
+protocol  = "osc"
+address   = "/ZIGSIM/iphone/touch01"   # ZIG SIM: /ZIGSIM/<Device UUID>/touch01
+ttl_ms    = 300                        # ZIG SIM only sends while a finger is down
+smoothing = 0.3
+fallback  = 0.0
+fade_ms   = 500
 
 # [[node]]
 # id        = "sonar"
@@ -143,4 +152,10 @@ range    = [255, 0]    # inverted: closer = darker
 node     = "sensor1"
 universe = 1
 channels = [4, 6]      # serial test sensor
+range    = [0, 255]
+
+[[route]]
+node     = "iphone_touch"
+universe = 1
+channels = [7, 9]      # phone touch (ZIG SIM)
 range    = [0, 255]

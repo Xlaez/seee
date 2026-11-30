@@ -1,0 +1,1 @@
+Grab 2x ESP32-WROOM dev boards (one for the sensor node, one to flash with WLED as a cheap Art-Net/sACN pixel receiver), 1x HC-SR04 or VL53L0X ToF sensor, and a short strip of WS2812B/WS2815 LEDs—that's the entire physical test bench.
