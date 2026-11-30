@@ -1,9 +1,9 @@
 //! Lighting pacer: a dedicated OS thread that reads the latest core frame
 //! and emits Art-Net / sACN with a hard `<= lighting_hz` (max 44 Hz) cap.
 //! Blocking std UDP sockets, fixed-size packet buffers, no allocation, no
-//! logging in the loop (failures are counted in `Stats`, and the raw errno of
-//! the latest one is left in `Stats::last_send_errno` for `send_errors.rs`
-//! to log from a non-real-time task).
+//! logging in the loop (failures are counted in `Stats` and the raw errno of
+//! the latest one is published with `Stats::record_send_failures`, for
+//! `send_errors.rs` to log from a non-real-time task).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -175,6 +175,9 @@ impl Tally {
         match result {
             Ok(()) => self.sent += 1,
             Err(code) => {
+                // Last failure wins. With several outputs failing for
+                // different reasons only one errno surfaces per frame; target
+                // order is fixed, so it is at least stable.
                 self.failed += 1;
                 self.errno = code;
             }
@@ -183,13 +186,9 @@ impl Tally {
 
     fn publish(&self, stats: &Stats) {
         stats::add(&stats.packets_sent, self.sent);
-        stats::add(&stats.send_errors, self.failed);
-        // Never cleared here: a frame with mixed success and failure (one
-        // output blocked, another fine) would otherwise flap the errno. The
-        // watcher clears it once `send_errors` stops rising.
-        if self.failed > 0 {
-            stats.last_send_errno.store(self.errno, Relaxed);
-        }
+        // Errno before count (see `record_send_failures`). Nothing ever clears
+        // `last_send_errno`; "failing now" is the watcher's call.
+        stats.record_send_failures(self.failed, self.errno);
     }
 }
 
@@ -302,11 +301,11 @@ mod tests {
     #[test]
     fn should_keep_errno_on_a_frame_with_no_failures() {
         let stats = Stats::default();
-        stats.last_send_errno.store(65, Relaxed);
+        stats.record_send_failures(1, 65);
         let mut tally = Tally::default();
         tally.record(Ok(()));
         tally.publish(&stats);
-        // Only the watcher clears it (after `send_errors` stops rising).
-        assert_eq!(stats.last_send_errno.load(Relaxed), 65);
+        // A healthy frame touches neither the errno nor the count.
+        assert_eq!(stats.sample_send_failures(), (1, 65));
     }
 }

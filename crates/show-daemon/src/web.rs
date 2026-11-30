@@ -119,7 +119,7 @@ struct TelemetryMsg<'a> {
     cues: Vec<CueMsg<'a>>,
     artnet_nodes: Vec<ArtNetNodeMsg>,
     stats: StatsSnapshot,
-    /// Description of `stats.last_send_errno` (`null` when it is `0`).
+    /// Description of `stats.send_errno_active` (`null` while sends are healthy).
     /// `StatsSnapshot` is `Copy`, so the string lives here instead.
     last_send_error: Option<String>,
 }
@@ -237,8 +237,8 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
                 channels: &u.data,
             })
             .collect(),
-        last_send_error: (stats.last_send_errno != 0)
-            .then(|| crate::send_errors::describe(stats.last_send_errno)),
+        last_send_error: (stats.send_errno_active != 0)
+            .then(|| crate::send_errors::describe(stats.send_errno_active)),
         stats,
     };
     serde_json::to_string(&msg).ok()
