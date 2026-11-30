@@ -37,6 +37,16 @@ stats! {
     serial_connects,
     /// Serial ports lost after being open (cable yanked, device reset).
     serial_disconnects,
+    /// MQTT PUBLISH packets received.
+    mqtt_messages,
+    /// MQTT payloads that were not a finite number.
+    mqtt_malformed,
+    /// MQTT messages on a topic no node maps.
+    mqtt_unmapped,
+    /// Successful MQTT broker connections (initial + reconnects).
+    mqtt_connects,
+    /// MQTT broker connections lost after being established.
+    mqtt_disconnects,
     /// Events handed to the core.
     events_sent,
     /// Events dropped because the core's bounded channel was full.

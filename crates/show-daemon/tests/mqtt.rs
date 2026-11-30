@@ -13,13 +13,16 @@ use common::*;
 use show_core::ShowConfig;
 use show_daemon::Daemon;
 
+/// Connected clients and the topics each subscribed to.
+type Clients = Arc<Mutex<Vec<(TcpStream, Vec<String>)>>>;
+
 /// Minimal MQTT 3.1.1 broker: CONNECT/CONNACK, SUBSCRIBE/SUBACK,
 /// PINGREQ/PINGRESP and QoS-0 PUBLISH fan-out. In "down" mode it drops
 /// every connection (existing and new), like a crashed broker.
 struct MockBroker {
     addr: SocketAddr,
     up: Arc<AtomicBool>,
-    clients: Arc<Mutex<Vec<(TcpStream, Vec<String>)>>>,
+    clients: Clients,
 }
 
 fn read_remaining_len(s: &mut TcpStream) -> std::io::Result<usize> {
@@ -54,7 +57,7 @@ impl MockBroker {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let up = Arc::new(AtomicBool::new(true));
-        let clients: Arc<Mutex<Vec<(TcpStream, Vec<String>)>>> = Arc::default();
+        let clients: Clients = Arc::default();
         let (u, c) = (up.clone(), clients.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming() {

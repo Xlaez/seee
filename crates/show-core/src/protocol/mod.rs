@@ -3,5 +3,6 @@
 //! and exist for tests, monitoring, and (later) merge/sniff features.
 
 pub mod artnet;
+pub mod mqtt;
 pub mod sacn;
 pub mod serial;

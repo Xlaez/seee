@@ -15,6 +15,7 @@ pub mod audio;
 pub mod audio_kira;
 mod core_thread;
 mod io_artnet;
+mod io_mqtt;
 mod io_osc;
 mod io_serial;
 mod lighting;
@@ -271,6 +272,15 @@ impl Daemon {
         };
         for cfg in &snapshot.serial {
             runtime.spawn(io_serial::run(
+                cfg.clone(),
+                view_rx.clone(),
+                event_tx.clone(),
+                stats.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+        for cfg in &snapshot.mqtt {
+            runtime.spawn(io_mqtt::run(
                 cfg.clone(),
                 view_rx.clone(),
                 event_tx.clone(),

@@ -98,6 +98,9 @@ pub struct InputConfig {
     /// Newline-delimited `<sensor_id>:<value>` serial ports (ESP32/Arduino).
     #[serde(default)]
     pub serial: Vec<SerialInputConfig>,
+    /// MQTT brokers; `protocol = "mqtt"` nodes subscribe to their `address` topic.
+    #[serde(default)]
+    pub mqtt: Vec<MqttInputConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +110,25 @@ pub struct SerialInputConfig {
     pub path: String,
     #[serde(default = "default_baud_rate")]
     pub baud_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttInputConfig {
+    pub host: String,
+    #[serde(default = "default_mqtt_port")]
+    pub port: u16,
+    /// Defaults to `showrunner-<pid>-<n>` so instances never kick each other.
+    pub client_id: Option<String>,
+    #[serde(default = "default_keep_alive")]
+    pub keep_alive_s: u64,
+}
+
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_keep_alive() -> u64 {
+    5
 }
 
 fn default_baud_rate() -> u32 {
@@ -322,6 +344,9 @@ pub struct ShowSnapshot {
     pub serial: Vec<SerialInputConfig>,
     /// Serial sensor id → node, for the I/O plane.
     pub serial_addresses: HashMap<String, NodeIdx>,
+    pub mqtt: Vec<MqttInputConfig>,
+    /// MQTT topic → node, for the I/O plane.
+    pub mqtt_topics: HashMap<String, NodeIdx>,
     pub web: WebConfig,
     pub audio_cues: Vec<AudioCueSpec>,
 }
@@ -377,6 +402,7 @@ impl ShowSnapshot {
             && self.lighting_hz == other.lighting_hz
             && self.osc == other.osc
             && self.serial == other.serial
+            && self.mqtt == other.mqtt
             && self.web == other.web
             && self.artnet_discovery == other.artnet_discovery
             && self.artnet == other.artnet
@@ -402,6 +428,9 @@ impl ShowConfig {
             osc.bind = lo(osc.bind);
         }
         self.web.bind = lo(self.web.bind);
+        for m in &mut self.input.mqtt {
+            m.host = "127.0.0.1".into();
+        }
         if let Some(d) = &mut self.output.artnet_discovery {
             d.poll_target = lo(d.poll_target);
             d.listen = lo(d.listen);
@@ -441,6 +470,7 @@ impl ShowConfig {
         let mut ids: HashMap<&str, NodeIdx> = HashMap::new();
         let mut osc_addresses = HashMap::new();
         let mut serial_addresses = HashMap::new();
+        let mut mqtt_topics = HashMap::new();
         let mut nodes = Vec::with_capacity(self.nodes.len());
         if self.nodes.len() > usize::from(u16::MAX) {
             errs.push("too many nodes".into());
@@ -481,8 +511,24 @@ impl ShowConfig {
                         ));
                     }
                 }
+                Protocol::Mqtt => {
+                    match n.address.as_deref() {
+                        Some(t) if !t.is_empty() && !t.contains(['+', '#']) => {
+                            if mqtt_topics.insert(t.to_owned(), idx).is_some() {
+                                errs.push(format!("{at}: MQTT topic `{t}` is used by another node"));
+                            }
+                        }
+                        Some(t) => errs.push(format!(
+                            "{at}: MQTT topic `{t}` must be non-empty and exact (no + or # wildcards)"
+                        )),
+                        None => errs.push(format!("{at}: protocol `mqtt` requires `address` (the topic)")),
+                    }
+                    if self.input.mqtt.is_empty() {
+                        errs.push(format!("{at}: protocol `mqtt` requires at least one [[input.mqtt]]"));
+                    }
+                }
                 p => errs.push(format!(
-                    "{at}: protocol `{p}` is not implemented yet (supported: `osc`, `serial`)"
+                    "{at}: protocol `{p}` is not implemented yet (supported: `osc`, `serial`, `mqtt`)"
                 )),
             }
             if n.ttl_ms == 0 {
@@ -619,6 +665,17 @@ impl ShowConfig {
                 self.web.telemetry_hz
             ));
         }
+        for (i, m) in self.input.mqtt.iter().enumerate() {
+            if m.host.trim().is_empty() || m.port == 0 {
+                errs.push(format!("input.mqtt #{}: host and port are required", i + 1));
+            }
+            if !(1..=3600).contains(&m.keep_alive_s) {
+                errs.push(format!(
+                    "input.mqtt #{}: keep_alive_s must be within 1..=3600",
+                    i + 1
+                ));
+            }
+        }
         for (i, sp) in self.input.serial.iter().enumerate() {
             if sp.path.trim().is_empty() {
                 errs.push(format!("input.serial #{}: path must not be empty", i + 1));
@@ -645,6 +702,8 @@ impl ShowConfig {
             osc_addresses,
             serial: self.input.serial.clone(),
             serial_addresses,
+            mqtt: self.input.mqtt.clone(),
+            mqtt_topics,
             web: self.web,
             audio_cues,
         })
@@ -817,6 +876,37 @@ mod tests {
         let s = ShowConfig::parse_and_compile(ok).unwrap();
         assert_eq!(s.audio_cues[0].key, crate::CueKey::from_id("bed"));
         assert!(s.audio_cues[0].looped);
+    }
+
+    #[test]
+    fn mqtt_nodes_need_exact_topics_and_a_broker() {
+        let ok = r#"
+            [[input.mqtt]]
+            host = "broker.local"
+            [[node]]
+            id = "temp"
+            protocol = "mqtt"
+            address = "venue/hall/temp"
+            ttl_ms = 2000
+        "#;
+        let s = ShowConfig::parse_and_compile(ok).unwrap();
+        assert_eq!((s.mqtt[0].port, s.mqtt[0].keep_alive_s), (1883, 5));
+        assert_eq!(s.mqtt_topics["venue/hall/temp"], NodeIdx(0));
+        let lo = ShowConfig::from_toml(ok).unwrap().into_loopback();
+        assert_eq!(lo.input.mqtt[0].host, "127.0.0.1");
+
+        let wild = ok.replace("venue/hall/temp", "venue/+/temp");
+        assert!(
+            ShowConfig::parse_and_compile(&wild)
+                .unwrap_err()
+                .to_string()
+                .contains("wildcards")
+        );
+        let no_broker = ok.replace("[[input.mqtt]]\n            host = \"broker.local\"", "");
+        let err = ShowConfig::parse_and_compile(&no_broker)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least one [[input.mqtt]]"), "{err}");
     }
 
     #[test]
