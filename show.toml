@@ -36,6 +36,14 @@ telemetry_hz = 20               # WebSocket update rate, 1..=30
 [[output.artnet]]
 target = "127.0.0.1:6454"   # unicast to an Art-Net node
 
+# Art-Net 4 discovery: poll the network and unicast ArtDmx to every node
+# for exactly the universes it announces (alongside any static targets).
+# [output.artnet_discovery]
+# poll_target     = "255.255.255.255:6454"   # or a directed broadcast, e.g. 2.255.255.255:6454
+# listen          = "0.0.0.0:6454"
+# interval_ms     = 2500
+# node_timeout_ms = 8000
+
 [[output.sacn]]
 target      = "127.0.0.1:5568"   # remove `target` to use multicast 239.255.<hi>.<lo>:5568
 priority    = 100                # 0..=200
@@ -70,6 +78,44 @@ fade_ms   = 3000
 # smoothing = 0.3
 # fallback  = 0.0
 # fade_ms   = 1000
+
+# MQTT: numeric payloads on exact topics.
+# [[input.mqtt]]
+# host = "192.168.1.10"
+# port = 1883
+# [[node]]
+# id       = "hall_temp"
+# protocol = "mqtt"
+# address  = "venue/hall/temperature"
+# ttl_ms   = 10000
+
+# MIDI (hardware ports need `--features midi`): CC or note, channels 1-16.
+# [[input.midi]]
+# port = "nanoKONTROL"            # case-insensitive substring of the port name
+# [[node]]
+# id       = "master_fader"
+# protocol = "midi"
+# address  = "cc:1:7"
+# ttl_ms   = 3600000              # controllers are quiet when untouched
+
+# --- Audio cues (real output needs `--features audio`) ------------------------
+# [[audio_cue]]
+# id            = "door_chime"
+# file          = "sounds/chime.wav"   # wav / ogg / flac / mp3, relative to this file
+# node          = "lidar_door"
+# trigger       = "rising"             # always | rising | while_above
+# threshold     = 0.6
+# hysteresis    = 0.05
+# fade_in_ms    = 20
+# fade_out_ms   = 800
+#
+# [[audio_cue]]
+# id            = "ambience"
+# file          = "sounds/ambience.ogg"
+# node          = "ultrasonic_1"
+# loop          = true
+# gain          = [0.2, 1.0]           # follows the sensor
+# failover_gain = 0.0                  # fade out if the sensor dies
 
 # --- Routes: normalized node value -> DMX channels --------------------------
 

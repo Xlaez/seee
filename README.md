@@ -6,10 +6,10 @@ lighting (Art-Net 4 and sACN/E1.31) and audio. It runs on a Raspberry Pi, an
 N100 mini-PC, macOS or Windows. It has no license dongles, no output caps and
 no universe limits.
 
-> **Status: Milestone 1.** OSC and USB-serial sensors feed smoothing and a
-> watchdog, which drive Art-Net and sACN at 44 Hz. A browser dashboard shows
-> live telemetry and lets you hot-swap the show file. Audio playback, MIDI
-> and MQTT are not built yet.
+> **Status: Milestone 2.** OSC, USB-serial, MQTT and MIDI sensors feed
+> smoothing and a watchdog. They drive Art-Net (static targets or ArtPoll
+> discovery) and sACN at 44 Hz, plus sensor-triggered audio cues. A browser
+> dashboard shows live telemetry and lets you hot-swap the show file.
 
 ## Quickstart (no hardware needed)
 
@@ -39,6 +39,16 @@ See [`show.toml`](show.toml) for an annotated example. A show declares
 sensor **nodes** (protocol, address, heartbeat TTL, EMA smoothing,
 fallback value, fade time) and **routes** that map each node's normalized
 `0.0..=1.0` value onto 1-indexed DMX universe/channel ranges.
+
+## Optional features
+
+```bash
+cargo build --release --features audio,midi   # kira audio output + hardware MIDI
+```
+
+On Linux both need ALSA headers (`sudo apt install libasound2-dev`). Without
+them, audio cues are evaluated but silent, and hardware MIDI ports aren't
+opened.
 
 ## Development
 
