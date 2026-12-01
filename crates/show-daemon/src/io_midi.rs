@@ -95,6 +95,17 @@ pub(crate) async fn run(
     }
 }
 
+/// Names of the MIDI input ports the OS currently offers.
+#[cfg(feature = "midi")]
+pub fn list_ports() -> Result<Vec<String>, String> {
+    let input = midir::MidiInput::new("showrunner-list").map_err(|e| e.to_string())?;
+    Ok(input
+        .ports()
+        .iter()
+        .filter_map(|p| input.port_name(p).ok())
+        .collect())
+}
+
 #[cfg(feature = "midi")]
 pub(crate) mod hardware {
     use std::sync::Arc;

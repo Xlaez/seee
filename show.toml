@@ -39,6 +39,9 @@ target = "192.168.1.133:6455"   # this Mac's Wi-Fi IP (static unicast); LAN node
 # Art-Net 4 discovery: poll the network and unicast ArtDmx to every node
 # for exactly the universes it announces (alongside any static targets).
 [output.artnet_discovery]
+# enabled       = true                     # false = discovery off (keep the block, e.g. while
+#                                          # testing); 6454 is bound with SO_REUSEADDR/SO_REUSEPORT
+#                                          # so local visualizers (DMXhub, Capture) can share it
 poll_target     = "192.168.1.255:6454"   # directed broadcast for the 192.168.1.0/24 Wi-Fi LAN
 listen          = "0.0.0.0:6454"
 interval_ms     = 2500

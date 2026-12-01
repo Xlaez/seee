@@ -202,16 +202,22 @@ pub struct OutputConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtNetDiscoveryConfig {
+    /// `false` keeps the section but turns discovery off (e.g. while a local
+    /// visualizer such as DMXhub or Capture owns port 6454).
+    #[serde(default = "default_discovery_enabled")]
+    pub enabled: bool,
     /// Where ArtPoll is sent: the limited or directed broadcast address.
     #[serde(default = "default_poll_target")]
     pub poll_target: SocketAddr,
     /// Local socket polls are sent from and ArtPollReplies are received on
-    /// (nodes reply to port 6454).
+    /// (nodes reply to port 6454). Bound with SO_REUSEADDR (+ SO_REUSEPORT
+    /// on Unix) so it can share 6454 with a visualizer on the same machine.
     #[serde(default = "default_discovery_listen")]
     pub listen: SocketAddr,
     #[serde(default = "default_poll_interval")]
     pub interval_ms: u64,
-    /// Forget a node not heard from for this long.
+    /// Mark a node offline (and stop unicasting to it) after this much
+    /// silence; it is forgotten entirely after ten times this.
     #[serde(default = "default_node_timeout")]
     pub node_timeout_ms: u64,
 }
@@ -222,11 +228,14 @@ fn default_poll_target() -> SocketAddr {
 fn default_discovery_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], crate::protocol::artnet::PORT))
 }
+fn default_discovery_enabled() -> bool {
+    true
+}
 fn default_poll_interval() -> u64 {
-    2_500
+    3_000
 }
 fn default_node_timeout() -> u64 {
-    8_000
+    10_000
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -729,7 +738,7 @@ impl ShowConfig {
             osc: self.input.osc.clone(),
             artnet: self.output.artnet.clone(),
             sacn: sacn_out,
-            artnet_discovery: self.output.artnet_discovery,
+            artnet_discovery: self.output.artnet_discovery.filter(|d| d.enabled),
             nodes,
             routes,
             universes,
@@ -1014,6 +1023,18 @@ mod tests {
         assert_eq!(d.poll_target.to_string(), "127.0.0.1:6454");
         assert_eq!(d.listen.to_string(), "127.0.0.1:6454");
         assert!(disc.compile().unwrap().artnet_discovery.is_some());
+        let d = ShowConfig::from_toml("[output.artnet_discovery]\n").unwrap();
+        let d = d.output.artnet_discovery.unwrap();
+        assert_eq!(
+            (d.enabled, d.interval_ms, d.node_timeout_ms),
+            (true, 3_000, 10_000)
+        );
+        let off =
+            ShowConfig::parse_and_compile("[output.artnet_discovery]\nenabled = false\n").unwrap();
+        assert!(
+            off.artnet_discovery.is_none(),
+            "enabled = false turns discovery off"
+        );
         let cfg = ShowConfig::from_toml(GOOD).unwrap().into_loopback();
         assert_eq!(
             cfg.output.sacn[0].target.unwrap().to_string(),

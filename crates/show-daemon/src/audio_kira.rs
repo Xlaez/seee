@@ -63,6 +63,33 @@ pub fn load_bank(
     (bank, errs)
 }
 
+/// Decode every cue's file and report problems, without any audio device.
+/// Used by `showrunner check` and `run --dry-run`.
+pub fn validate_files(cues: &[ResolvedCue]) -> Vec<String> {
+    load_bank(cues, &mut HashMap::new()).1
+}
+
+/// Backend for `--dry-run`: decodes (validates) each sound bank on install
+/// but never opens the OS audio device; commands are discarded.
+#[derive(Default)]
+pub struct DecodeOnly {
+    cache: HashMap<PathBuf, StaticSoundData>,
+}
+
+impl AudioBackend for DecodeOnly {
+    fn name(&self) -> &'static str {
+        "decode-only (dry run)"
+    }
+
+    fn install(&mut self, cues: &[ResolvedCue]) -> Vec<String> {
+        self.cache
+            .retain(|path, _| cues.iter().any(|c| &c.path == path));
+        load_bank(cues, &mut self.cache).1
+    }
+
+    fn command(&mut self, _cmd: AudioCommand) {}
+}
+
 pub struct KiraAudio {
     manager: AudioManager<DefaultBackend>,
     cache: HashMap<PathBuf, StaticSoundData>,

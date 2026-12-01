@@ -98,6 +98,10 @@ fn router(state: WebState) -> Router {
     Router::new()
         .route("/api/show", get(get_show).post(post_show))
         .route("/api/telemetry", get(get_telemetry))
+        // Same live frame as /api/telemetry: nodes, audio cues (playing, gain),
+        // universes, discovered Art-Net nodes, stats.
+        .route("/api/state", get(get_telemetry))
+        .route("/api/nodes", get(get_nodes))
         .route("/ws", get(ws_upgrade))
         .fallback(get(asset))
         .with_state(state)
@@ -133,6 +137,23 @@ struct ArtNetNodeMsg {
     long_name: String,
     universes: Vec<u16>,
     last_seen_ms: u64,
+    /// `false` once silent past `node_timeout_ms` (no unicast until it replies).
+    online: bool,
+}
+
+impl ArtNetNodeMsg {
+    fn from_node(n: &crate::io_artnet::DiscoveredNode) -> Self {
+        Self {
+            ip: n.addr.ip().to_string(),
+            port: n.addr.port(),
+            bind_index: n.bind_index,
+            short_name: n.short_name.clone(),
+            long_name: n.long_name.clone(),
+            universes: n.universes.clone(),
+            last_seen_ms: n.last_seen.elapsed().as_millis() as u64,
+            online: n.online,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -208,15 +229,7 @@ fn render(t: &Telemetry, state: &WebState) -> Option<String> {
             .artnet_nodes
             .borrow()
             .iter()
-            .map(|n| ArtNetNodeMsg {
-                ip: n.addr.ip().to_string(),
-                port: n.addr.port(),
-                bind_index: n.bind_index,
-                short_name: n.short_name.clone(),
-                long_name: n.long_name.clone(),
-                universes: n.universes.clone(),
-                last_seen_ms: n.last_seen.elapsed().as_millis() as u64,
-            })
+            .map(ArtNetNodeMsg::from_node)
             .collect(),
         cues: snap
             .audio_cues
@@ -265,6 +278,17 @@ async fn pump(
             tx.send_replace(Arc::from(json));
         }
     }
+}
+
+/// Discovered Art-Net nodes (online and offline), fresh on every request.
+async fn get_nodes(State(state): State<WebState>) -> Response {
+    let nodes: Vec<ArtNetNodeMsg> = state
+        .artnet_nodes
+        .borrow()
+        .iter()
+        .map(ArtNetNodeMsg::from_node)
+        .collect();
+    axum::Json(nodes).into_response()
 }
 
 async fn get_telemetry(State(state): State<WebState>) -> Response {
